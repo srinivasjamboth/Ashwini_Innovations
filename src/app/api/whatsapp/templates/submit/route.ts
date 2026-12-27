@@ -68,15 +68,99 @@ function buildUpsertRow(
   }
 }
 
+async function findExistingTemplateId(
+  supabase: SupabaseClient,
+  row: ReturnType<typeof buildUpsertRow>,
+): Promise<{
+  id: string | null
+  error: { message: string; code?: string } | null
+}> {
+  // Match in the same priority order as /api/whatsapp/templates/sync:
+  // 1. Current WABA + meta_template_id (e.g. webhook stub already landed)
+  if (row.meta_template_id) {
+    const { data: byMeta, error: metaErr } = await supabase
+      .from('message_templates')
+      .select('id')
+      .eq('account_id', row.account_id)
+      .eq('waba_id', row.waba_id)
+      .eq('meta_template_id', row.meta_template_id)
+      .maybeSingle()
+    if (metaErr) return { id: null, error: metaErr }
+    if (byMeta?.id) return { id: byMeta.id, error: null }
+  }
+
+  // 2. Current WABA + (name, language) (draft/retry/soft-removed row)
+  const { data: byName, error: nameErr } = await supabase
+    .from('message_templates')
+    .select('id')
+    .eq('account_id', row.account_id)
+    .eq('waba_id', row.waba_id)
+    .eq('name', row.name)
+    .eq('language', row.language)
+    .maybeSingle()
+  if (nameErr) return { id: null, error: nameErr }
+  if (byName?.id) return { id: byName.id, error: null }
+
+  // 3. Legacy (waba_id IS NULL) + meta_template_id (adoption)
+  if (row.meta_template_id) {
+    const { data: legacy, error: legacyErr } = await supabase
+      .from('message_templates')
+      .select('id')
+      .eq('account_id', row.account_id)
+      .is('waba_id', null)
+      .eq('meta_template_id', row.meta_template_id)
+      .maybeSingle()
+    if (legacyErr) return { id: null, error: legacyErr }
+    if (legacy?.id) return { id: legacy.id, error: null }
+  }
+
+  return { id: null, error: null }
+}
+
 async function upsertTemplateRow(
   supabase: SupabaseClient,
   row: ReturnType<typeof buildUpsertRow>,
 ) {
-  return supabase
+  // PostgREST's `.upsert(..., { onConflict: 'waba_id,name,language' })`
+  // emits ON CONFLICT without a WHERE predicate, which Postgres rejects
+  // (42P10) against the partial unique index
+  // `idx_message_templates_waba_name_lang` (`WHERE waba_id IS NOT NULL`).
+  // Match the existing row explicitly and fall back to an update if a
+  // concurrent webhook stub or sync wins the insert race (23505).
+  const lookup = await findExistingTemplateId(supabase, row)
+  if (lookup.error) return { data: null, error: lookup.error }
+
+  if (lookup.id) {
+    return supabase
+      .from('message_templates')
+      .update(row)
+      .eq('id', lookup.id)
+      .eq('account_id', row.account_id)
+      .select()
+      .single()
+  }
+
+  const inserted = await supabase
     .from('message_templates')
-    .upsert(row, { onConflict: 'waba_id,name,language' })
+    .insert(row)
     .select()
     .single()
+
+  if (inserted.error && inserted.error.code === '23505') {
+    const retry = await findExistingTemplateId(supabase, row)
+    if (retry.error) return { data: null, error: retry.error }
+    if (retry.id) {
+      return supabase
+        .from('message_templates')
+        .update(row)
+        .eq('id', retry.id)
+        .eq('account_id', row.account_id)
+        .select()
+        .single()
+    }
+  }
+
+  return inserted
 }
 
 /**
