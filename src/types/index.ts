@@ -426,32 +426,41 @@ export interface PublishedFlowOption {
   id: string;
   name: string;
   meta_flow_id: string;
+  status?: WhatsAppFlowStatus;
   /** Entry screen id, or null when the stored JSON has no usable `id`. */
   first_screen: string | null;
 }
 
-// Our three-state view of a WhatsApp Flow (migration 043). Meta's richer
-// set — DRAFT/PUBLISHED/DEPRECATED/BLOCKED/THROTTLED — collapses to this:
-// anything that is not sendable to customers is `draft`, and `error` is
-// strictly local (it means our call to Meta failed, which Meta never
-// reports as a status).
-export type WhatsAppFlowStatus = 'draft' | 'published' | 'error';
+// WhatsApp Flow statuses (migrations 043 + 062). Meta's status values
+// are preserved verbatim (lowercased); `error` is strictly local (it
+// means our call to Meta failed, which Meta never reports as a status).
+export type WhatsAppFlowStatus =
+  | 'draft'
+  | 'published'
+  | 'deprecated'
+  | 'blocked'
+  | 'throttled'
+  | 'error';
 
 export interface WhatsAppFlow {
   id: string;
   account_id: string;
+  /** Connected Meta WABA id (nullable for legacy/unadopted rows). */
+  waba_id?: string | null;
   /** Audit only — who created the row. */
   created_by?: string | null;
   /** Meta's Flow id. Null when Meta rejected the create outright. */
   meta_flow_id?: string | null;
   name: string;
   status: WhatsAppFlowStatus;
-  /** The Flow Builder JSON we submitted (version + screens). */
-  flow_json: unknown;
+  /** The Flow Builder JSON we submitted (null for Meta-only synced flows). */
+  flow_json: unknown | null;
   /** Derived from `flow_json.screens`; stored so lists skip shipping the JSON. */
   screens_count: number;
   /** Last Meta rejection / validation message; cleared on a successful re-create. */
   error_message?: string | null;
+  /** Soft-removed timestamp when Meta no longer returns this flow on sync. */
+  removed_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -834,6 +843,17 @@ export interface SendTemplateStepConfig {
   /** Send-time overrides keyed by button index (URL buttons with a
    *  variable suffix, COPY_CODE overrides). */
   buttonParams?: Record<string, string>;
+  /** Structured variable mappings (static / field / custom_field / variable + fallback). */
+  varMappings?: Record<
+    string,
+    {
+      type: 'static' | 'field' | 'custom_field' | 'variable';
+      value: string;
+      fallback?: string;
+    }
+  >;
+  /** Optional media header URL override for IMAGE/VIDEO/DOCUMENT templates. */
+  headerMediaUrl?: string;
 }
 
 export interface TagStepConfig {
@@ -877,11 +897,28 @@ export type ConditionSubject =
   | 'time_of_day';
 
 export interface ConditionStepConfig {
-  subject: ConditionSubject;
+  /** Legacy single-condition fields (still supported at runtime for existing flows). */
+  subject?: ConditionSubject;
   /** e.g. field name, tag id, substring, or "HH:mm-HH:mm" depending on subject */
   operand?: string;
   /** For contact_field equals / message_content contains — comparison value */
   value?: string;
+  /** Multi-row Condition node config (logic + attribute condition rows). */
+  logic?: 'and' | 'or';
+  conditions?: Array<{
+    id: string;
+    attribute_id: string;
+    operator:
+      | 'equal'
+      | 'not_equal'
+      | 'contains'
+      | 'not_contains'
+      | 'greater_than'
+      | 'less_than'
+      | 'is_empty'
+      | 'is_not_empty';
+    value?: string;
+  }>;
 }
 
 export interface SendWebhookStepConfig {
@@ -972,7 +1009,7 @@ export interface AutomationStep {
   id: string;
   automation_id: string;
   parent_step_id?: string | null;
-  branch?: 'yes' | 'no' | null;
+  branch?: 'yes' | 'no' | 'next' | null;
   step_type: AutomationStepType;
   step_config: AutomationStepConfig;
   position: number;

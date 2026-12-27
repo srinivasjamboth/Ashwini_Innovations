@@ -3,11 +3,13 @@
 import { useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { Loader2, Trash2, Upload } from "lucide-react"
+import { AlertTriangle, Loader2, Plus, RefreshCw, Trash2, Upload } from "lucide-react"
 
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select"
 import {
   Sheet,
   SheetContent,
@@ -17,6 +19,8 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { InteractiveBuilder } from "@/components/interactive/interactive-builder"
+import { CreateFormPanel } from "@/components/forms/create-form-panel"
+import { ConditionEditor } from "@/components/automations/condition-editor"
 import {
   asInteractiveCfg,
   AgentSelect,
@@ -30,9 +34,16 @@ import {
   toCfg,
   useResources,
 } from "@/components/automations/automation-resources"
+import {
+  captureVideoPoster,
+  NodeMediaLightbox,
+  NodeMediaPreview,
+  validateAutomationMediaFile,
+  type LightboxPayload,
+} from "@/components/automations/node-media-preview"
 import { ACCENT_CLASS, isLegacyOnlyType, nodeTitle } from "@/components/automations/automation-canvas"
-import { AUTOMATION_NODE_META, type AutomationNodeRow } from "@/lib/automations/graph-types"
-import { uploadAccountMedia, MEDIA_MAX_BYTES } from "@/lib/storage/upload-media"
+import { AUTOMATION_NODE_META, isRemovedNodeType, type AutomationNodeRow } from "@/lib/automations/graph-types"
+import { uploadAccountMedia } from "@/lib/storage/upload-media"
 import type {
   AutomationTriggerType,
   KeywordMatchTriggerConfig,
@@ -136,9 +147,11 @@ function PanelBody({
           <SheetDescription className="mt-0.5 truncate text-xs text-muted-foreground">
             {isStart
               ? t("nodeTypes.starting_step.description")
-              : isLegacyOnlyType(node.type)
-                ? ""
-                : t(`nodeTypes.${node.type}.description`)}
+              : isRemovedNodeType(node.type)
+                ? "This node type has been removed and must be deleted before publishing."
+                : isLegacyOnlyType(node.type)
+                  ? ""
+                  : t(`nodeTypes.${node.type}.description`)}
           </SheetDescription>
         </div>
       </SheetHeader>
@@ -439,38 +452,24 @@ function NodeConfigFields({
     case "whatsapp_form":
       return <WhatsAppFormFields cfg={cfg} set={set} t={t} />
     case "payment":
+    case "google_sheet":
+    case "meta_capi":
       return (
-        <>
-          <div className="grid grid-cols-2 gap-2">
-            <FieldBlock label={t("config.amountLabel")}>
-              <Input
-                type="number"
-                min={0}
-                step="0.01"
-                value={String(cfg.amount ?? 0)}
-                onChange={(e) => set({ amount: Math.max(0, Number(e.target.value)) })}
-                className="bg-muted text-foreground"
-              />
-            </FieldBlock>
-            <FieldBlock label={t("config.currencyLabel")}>
-              <Input
-                value={(cfg.currency as string) ?? ""}
-                onChange={(e) => set({ currency: e.target.value.toUpperCase().slice(0, 3) })}
-                placeholder="INR"
-                className="bg-muted font-mono uppercase text-foreground"
-              />
-            </FieldBlock>
+        <div className="flex items-start gap-2 rounded-md border border-dashed border-border bg-muted/50 p-3 text-xs text-muted-foreground">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+          <div className="space-y-1">
+            <p className="font-medium text-foreground">Removed node type</p>
+            <p>
+              {node.type === "google_sheet"
+                ? "Google Sheet nodes have been removed from automations."
+                : node.type === "meta_capi"
+                  ? "Meta Conversion API nodes have been removed from automations."
+                  : "Payment nodes are no longer supported in automations."}{" "}
+              Delete this node before publishing. At runtime, existing flows skip
+              it and continue to the next step.
+            </p>
           </div>
-          <FieldBlock label={t("config.descriptionLabel")}>
-            <Input
-              value={(cfg.description as string) ?? ""}
-              onChange={(e) => set({ description: e.target.value })}
-              placeholder={t("config.placeholderDescription")}
-              className="bg-muted text-foreground"
-            />
-          </FieldBlock>
-          <p className="text-[11px] text-muted-foreground">{t("config.paymentHint")}</p>
-        </>
+        </div>
       )
     // ---- Actions palette ----
     case "save_attribute":
@@ -504,52 +503,6 @@ function NodeConfigFields({
             t={t}
           />
         </FieldBlock>
-      )
-    case "google_sheet":
-      return (
-        <>
-          <FieldBlock label={t("config.spreadsheetLabel")}>
-            <Input
-              value={(cfg.spreadsheet as string) ?? ""}
-              onChange={(e) => set({ spreadsheet: e.target.value })}
-              placeholder={t("config.placeholderSpreadsheet")}
-              className="bg-muted text-foreground"
-            />
-          </FieldBlock>
-          <PairRows
-            label={t("config.mappingLabel")}
-            firstHeader={t("config.columnLabel")}
-            secondHeader={t("config.valueLabel")}
-            rows={(cfg.mapping as { column: string; value: string }[]) ?? []}
-            firstKey="column"
-            secondKey="value"
-            onChange={(rows) => set({ mapping: rows })}
-          />
-          <p className="text-[11px] text-muted-foreground">{t("config.googleSheetHint")}</p>
-        </>
-      )
-    case "meta_capi":
-      return (
-        <>
-          <FieldBlock label={t("config.eventTypeLabel")}>
-            <Input
-              value={(cfg.event_type as string) ?? ""}
-              onChange={(e) => set({ event_type: e.target.value })}
-              placeholder="Purchase"
-              className="bg-muted text-foreground"
-            />
-          </FieldBlock>
-          <PairRows
-            label={t("config.customDataLabel")}
-            firstHeader={t("config.keyLabel")}
-            secondHeader={t("config.valueLabel")}
-            rows={(cfg.custom_data as { key: string; value: string }[]) ?? []}
-            firstKey="key"
-            secondKey="value"
-            onChange={(rows) => set({ custom_data: rows })}
-          />
-          <p className="text-[11px] text-muted-foreground">{t("config.metaCapiHint")}</p>
-        </>
       )
     case "time_delay":
     case "wait":
@@ -638,7 +591,12 @@ function NodeConfigFields({
         </>
       )
     case "condition":
-      return <ConditionFields cfg={cfg} set={set} t={t} />
+      return (
+        <ConditionEditor
+          config={cfg}
+          onChange={(next) => replace(next as unknown as Record<string, unknown>)}
+        />
+      )
     // ---- Legacy-only types ----
     case "send_message":
       return (
@@ -727,13 +685,134 @@ function MediaFields({
   set: (patch: Record<string, unknown>) => void
   t: ReturnType<typeof useTranslations>
 }) {
-  const kind = (cfg.media_kind as string) ?? "image"
+  const kind = (
+    cfg.media_kind === "video" || cfg.media_kind === "document"
+      ? cfg.media_kind
+      : "image"
+  ) as "image" | "video" | "document"
+  const url = typeof cfg.url === "string" ? cfg.url : ""
+  const filename = typeof cfg.filename === "string" ? cfg.filename : undefined
+  const size = typeof cfg.size === "number" ? cfg.size : undefined
+  const posterUrl = typeof cfg.poster_url === "string" ? cfg.poster_url : undefined
+  const caption = typeof cfg.caption === "string" ? cfg.caption : ""
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [lightboxItem, setLightboxItem] = useState<LightboxPayload | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const lastFileRef = useRef<File | null>(null)
+
+  const accept =
+    kind === "image"
+      ? "image/png,image/jpeg,image/webp"
+      : kind === "video"
+        ? "video/mp4,video/3gpp"
+        : ".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
+
+  const uploadFile = async (file: File | undefined) => {
+    if (!file) return
+    lastFileRef.current = file
+    const validationErr = validateAutomationMediaFile(kind, file)
+    if (validationErr) {
+      setUploadError(validationErr)
+      toast.error(validationErr)
+      return
+    }
+    setUploadError(null)
+    setUploading(true)
+    try {
+      const { publicUrl } = await uploadAccountMedia(AUTOMATION_MEDIA_BUCKET, file)
+      let nextPoster: string | undefined
+      if (kind === "video") {
+        const posterFile = await captureVideoPoster(file)
+        if (posterFile) {
+          try {
+            const uploadedPoster = await uploadAccountMedia(AUTOMATION_MEDIA_BUCKET, posterFile)
+            nextPoster = uploadedPoster.publicUrl
+          } catch {
+            // Non-fatal: preview degrades to video icon placeholder.
+          }
+        }
+      }
+      set({
+        url: publicUrl,
+        filename: file.name,
+        size: file.size,
+        mime: file.type || undefined,
+        poster_url: kind === "video" ? nextPoster : undefined,
+      })
+      toast.success(t("canvas.uploaded"))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : t("canvas.uploadFailed")
+      setUploadError(message)
+      toast.error(message)
+    } finally {
+      setUploading(false)
+      if (inputRef.current) inputRef.current.value = ""
+    }
+  }
+
   return (
     <>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={accept}
+        className="hidden"
+        onChange={(e) => void uploadFile(e.target.files?.[0])}
+      />
+
+      <NodeMediaPreview
+        kind={kind}
+        url={url}
+        caption={caption}
+        filename={filename}
+        size={size}
+        posterUrl={posterUrl}
+        onOpenLightbox={setLightboxItem}
+        onUploadClick={() => inputRef.current?.click()}
+        onReplace={() => inputRef.current?.click()}
+        onRemove={() =>
+          set({ url: "", filename: undefined, size: undefined, mime: undefined, poster_url: undefined })
+        }
+      />
+
+      {uploading && (
+        <div className="flex items-center gap-2 rounded-md border border-border bg-muted/50 px-2.5 py-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+          <span>{t("canvas.uploading")}</span>
+        </div>
+      )}
+
+      {uploadError && (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-xs text-red-500">
+          <span className="min-w-0 flex-1">{uploadError}</span>
+          {lastFileRef.current && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 shrink-0 px-2 text-[11px]"
+              onClick={() => void uploadFile(lastFileRef.current ?? undefined)}
+            >
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
+
       <FieldBlock label={t("config.mediaKindLabel")}>
         <select
           value={kind}
-          onChange={(e) => set({ media_kind: e.target.value })}
+          onChange={(e) => {
+            const nextKind = e.target.value as "image" | "video" | "document"
+            set({
+              media_kind: nextKind,
+              ...(nextKind !== kind
+                ? { url: "", filename: undefined, size: undefined, mime: undefined, poster_url: undefined }
+                : {}),
+            })
+            setUploadError(null)
+          }}
           className={SELECT_CLASS}
         >
           <option value="image">{t("config.kinds.image")}</option>
@@ -741,40 +820,27 @@ function MediaFields({
           <option value="document">{t("config.kinds.document")}</option>
         </select>
       </FieldBlock>
-      <UploadRow
-        accept={kind === "image" ? "image/*" : kind === "video" ? "video/*" : ".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"}
-        onUploaded={(publicUrl, filename) =>
-          // One patch for both fields so the panel never renders a
-          // half-uploaded state.
-          set({ url: publicUrl, ...(kind === "document" ? { filename } : {}) })
-        }
-        t={t}
-      />
-      <FieldBlock label={t("config.urlLabel")}>
-        <Input
-          value={(cfg.url as string) ?? ""}
-          onChange={(e) => set({ url: e.target.value })}
-          placeholder="https://…"
-          className="bg-muted text-foreground"
-        />
-      </FieldBlock>
+
       <FieldBlock label={t("config.captionLabel")}>
         <Textarea
-          value={(cfg.caption as string) ?? ""}
+          value={caption}
           onChange={(e) => set({ caption: e.target.value })}
           placeholder={t("config.placeholderCaption")}
           className="min-h-16 bg-muted text-foreground"
         />
       </FieldBlock>
+
       {kind === "document" && (
         <FieldBlock label={t("config.filenameLabel")}>
           <Input
-            value={(cfg.filename as string) ?? ""}
+            value={filename ?? ""}
             onChange={(e) => set({ filename: e.target.value })}
             className="bg-muted text-foreground"
           />
         </FieldBlock>
       )}
+
+      <NodeMediaLightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
     </>
   )
 }
@@ -788,49 +854,38 @@ function AudioFields({
   set: (patch: Record<string, unknown>) => void
   t: ReturnType<typeof useTranslations>
 }) {
-  return (
-    <>
-      <UploadRow accept="audio/*" onUploaded={(publicUrl) => set({ url: publicUrl })} t={t} />
-      <FieldBlock label={t("config.urlLabel")}>
-        <Input
-          value={(cfg.url as string) ?? ""}
-          onChange={(e) => set({ url: e.target.value })}
-          placeholder="https://…"
-          className="bg-muted text-foreground"
-        />
-      </FieldBlock>
-    </>
-  )
-}
-
-/** Hidden-file-input upload button backed by the app's existing
- *  account-scoped storage helper (same path the chat composer and the
- *  flows canvas use). */
-function UploadRow({
-  accept,
-  onUploaded,
-  t,
-}: {
-  accept: string
-  onUploaded: (publicUrl: string, filename: string) => void
-  t: ReturnType<typeof useTranslations>
-}) {
+  const url = typeof cfg.url === "string" ? cfg.url : ""
+  const filename = typeof cfg.filename === "string" ? cfg.filename : undefined
+  const size = typeof cfg.size === "number" ? cfg.size : undefined
   const inputRef = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const lastFileRef = useRef<File | null>(null)
 
-  const handleFile = async (file: File | undefined) => {
+  const uploadFile = async (file: File | undefined) => {
     if (!file) return
-    if (file.size > MEDIA_MAX_BYTES) {
-      toast.error(t("canvas.fileTooLarge", { max: String(Math.round(MEDIA_MAX_BYTES / (1024 * 1024))) }))
+    lastFileRef.current = file
+    const validationErr = validateAutomationMediaFile("audio", file)
+    if (validationErr) {
+      setUploadError(validationErr)
+      toast.error(validationErr)
       return
     }
+    setUploadError(null)
     setUploading(true)
     try {
       const { publicUrl } = await uploadAccountMedia(AUTOMATION_MEDIA_BUCKET, file)
-      onUploaded(publicUrl, file.name)
+      set({
+        url: publicUrl,
+        filename: file.name,
+        size: file.size,
+        mime: file.type || undefined,
+      })
       toast.success(t("canvas.uploaded"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("canvas.uploadFailed"))
+      const message = err instanceof Error ? err.message : t("canvas.uploadFailed")
+      setUploadError(message)
+      toast.error(message)
     } finally {
       setUploading(false)
       if (inputRef.current) inputRef.current.value = ""
@@ -838,29 +893,53 @@ function UploadRow({
   }
 
   return (
-    <div>
+    <>
       <input
         ref={inputRef}
         type="file"
-        accept={accept}
+        accept=".aac,.amr,.mp3,.m4a,.ogg,audio/aac,audio/amr,audio/mpeg,audio/mp4,audio/ogg"
         className="hidden"
-        onChange={(e) => void handleFile(e.target.files?.[0])}
+        onChange={(e) => void uploadFile(e.target.files?.[0])}
       />
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        disabled={uploading}
-        onClick={() => inputRef.current?.click()}
-      >
-        {uploading ? (
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        ) : (
-          <Upload className="h-3.5 w-3.5" />
-        )}
-        {uploading ? t("canvas.uploading") : t("canvas.upload")}
-      </Button>
-    </div>
+
+      <NodeMediaPreview
+        kind="audio"
+        url={url}
+        filename={filename}
+        size={size}
+        onUploadClick={() => inputRef.current?.click()}
+        onReplace={() => inputRef.current?.click()}
+        onRemove={() => set({ url: "", filename: undefined, size: undefined, mime: undefined })}
+      />
+
+      {uploading && (
+        <div className="flex items-center gap-2 rounded-md border border-border bg-muted/50 px-2.5 py-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+          <span>{t("canvas.uploading")}</span>
+        </div>
+      )}
+
+      {uploadError && (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-xs text-red-500">
+          <span className="min-w-0 flex-1">{uploadError}</span>
+          {lastFileRef.current && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 shrink-0 px-2 text-[11px]"
+              onClick={() => void uploadFile(lastFileRef.current ?? undefined)}
+            >
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
+
+      <p className="text-[11px] text-muted-foreground">
+        Supported audio: AAC, AMR, MP3, M4A, or OGG (up to 16 MB).
+      </p>
+    </>
   )
 }
 
@@ -873,87 +952,110 @@ function WhatsAppFormFields({
   set: (patch: Record<string, unknown>) => void
   t: ReturnType<typeof useTranslations>
 }) {
-  const { publishedFlows } = useResources()
+  const {
+    publishedFlows,
+    formsLoading,
+    formsSyncing,
+    formsError,
+    formsConnected,
+    formsLastSyncedAt,
+    refreshForms,
+    syncForms,
+  } = useResources()
+  const [createOpen, setCreateOpen] = useState(false)
   const value = (cfg.flow_id as string) ?? ""
 
-  // Choices come only from the Forms page — no manual flow-id entry. A
-  // saved flow that has since been deleted still shows as a labelled
-  // option so editing an existing automation doesn't silently drop it.
   const selected = publishedFlows.find((f: PublishedFlowOption) => f.id === value)
-  return (
-    <FieldBlock label={t("config.flowLabel")}>
-      <select
-        value={value}
-        onChange={(e) => set({ flow_id: e.target.value })}
-        className={SELECT_CLASS}
-        disabled={publishedFlows.length === 0}
-      >
-        <option value="">{t("config.selectFlow")}</option>
-        {publishedFlows.map((f) => (
-          <option key={f.id} value={f.id}>
-            {f.name}
-          </option>
-        ))}
-        {value && !selected && (
-          <option value={value}>{t("config.unknownFlow", { id: value })}</option>
-        )}
-      </select>
-      <p className="mt-1 text-[11px] text-muted-foreground">
-        {publishedFlows.length === 0 ? t("config.noPublishedFlows") : t("config.flowHelp")}
-      </p>
-    </FieldBlock>
-  )
-}
+  const isStale = Boolean(value) && !formsLoading && !formsSyncing && !formsError && !selected
 
-function ConditionFields({
-  cfg,
-  set,
-  t,
-}: {
-  cfg: Record<string, unknown>
-  set: (patch: Record<string, unknown>) => void
-  t: ReturnType<typeof useTranslations>
-}) {
+  const options: SearchableSelectOption[] = publishedFlows.map((f) => ({
+    value: f.id,
+    label: f.name,
+    searchText: `${f.name} ${f.status ?? "published"} ${f.meta_flow_id}`,
+    render: (
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate font-medium text-foreground">{f.name}</span>
+        <Badge
+          variant="outline"
+          className="h-4 shrink-0 border-emerald-500/30 bg-emerald-500/10 px-1 text-[9px] uppercase text-emerald-500"
+        >
+          {f.status ?? "published"}
+        </Badge>
+      </div>
+    ),
+  }))
+
   return (
     <>
-      <FieldBlock label={t("config.subjectLabel")}>
-        <select
-          value={(cfg.subject as string) ?? "tag_presence"}
-          onChange={(e) => set({ subject: e.target.value })}
-          className={SELECT_CLASS}
-        >
-          <option value="tag_presence">{t("config.subjects.tag_presence")}</option>
-          <option value="contact_field">{t("config.subjects.contact_field")}</option>
-          <option value="message_content">{t("config.subjects.message_content")}</option>
-          <option value="time_of_day">{t("config.subjects.time_of_day")}</option>
-        </select>
-      </FieldBlock>
-      <FieldBlock label={t("config.operandLabel")}>
-        <Input
-          placeholder={
-            cfg.subject === "time_of_day"
-              ? t("config.placeholderTime")
-              : cfg.subject === "contact_field"
-                ? t("config.placeholderContact")
-                : cfg.subject === "tag_presence"
-                  ? t("config.placeholderTag")
-                  : ""
+      <FieldBlock label={t("config.flowLabel")}>
+        <SearchableSelect
+          value={value}
+          onChange={(nextId) => set({ flow_id: nextId })}
+          options={options}
+          placeholder={t("config.selectFlow")}
+          searchPlaceholder="Search published forms…"
+          loading={formsLoading || formsSyncing}
+          loadingLabel="Fetching forms from your WhatsApp account..."
+          error={formsError}
+          onRetry={() => void syncForms(true)}
+          selectedLabel={selected?.name ?? (value ? value : undefined)}
+          onOpenChange={(open) => {
+            if (open && formsConnected) void syncForms(false)
+          }}
+          headerAction={
+            <>
+              <span className="truncate">
+                {formsLastSyncedAt
+                  ? `Updated ${new Date(formsLastSyncedAt).toLocaleTimeString()}`
+                  : "Not synced yet"}
+              </span>
+              <button
+                type="button"
+                disabled={!formsConnected || formsSyncing}
+                onClick={() => void syncForms(true)}
+                className="inline-flex shrink-0 items-center gap-1 text-primary hover:underline disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${formsSyncing ? "animate-spin" : ""}`} />
+                Refresh
+              </button>
+            </>
           }
-          value={(cfg.operand as string) ?? ""}
-          onChange={(e) => set({ operand: e.target.value })}
-          className="bg-muted text-foreground"
+          emptyContent={
+            !formsConnected
+              ? "Connect your WhatsApp Business account first."
+              : t("config.noPublishedFlows")
+          }
+          footer={
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="flex w-full items-center justify-center gap-1 rounded px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Create Form
+            </button>
+          }
         />
+
+        {isStale && (
+          <div className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-600 dark:text-amber-400">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>Form not available for the connected WhatsApp account</span>
+          </div>
+        )}
+
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          {publishedFlows.length === 0 ? t("config.noPublishedFlows") : t("config.flowHelp")}
+        </p>
       </FieldBlock>
-      {(cfg.subject === "contact_field" || cfg.subject === "message_content") && (
-        <FieldBlock label={t("config.valueLabel")}>
-          <Input
-            value={(cfg.value as string) ?? ""}
-            onChange={(e) => set({ value: e.target.value })}
-            className="bg-muted text-foreground"
-          />
-        </FieldBlock>
-      )}
-      <p className="text-[11px] text-muted-foreground">{t("canvas.conditionHint")}</p>
+
+      <CreateFormPanel
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onCreated={async () => {
+          await refreshForms()
+        }}
+      />
     </>
   )
 }
@@ -962,6 +1064,7 @@ function ConditionFields({
 // Repeating key/value rows + JSON object textarea
 // ------------------------------------------------------------
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function PairRows({
   label,
   firstHeader,

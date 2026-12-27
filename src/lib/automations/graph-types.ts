@@ -29,9 +29,9 @@ import type { InteractiveMessagePayload } from '@/lib/whatsapp/interactive'
 // canvas unchanged.
 // ------------------------------------------------------------
 
-/** The 15 canvas palette types. */
+/** The 12 active canvas palette types (Payment, Google Sheet, and Meta CAPI removed). */
 export const PALETTE_NODE_TYPES = [
-  // Messages tab, in spec order
+  // Messages tab, in spec order (exact 7 options)
   'text_button',
   'media',
   'audio',
@@ -39,18 +39,21 @@ export const PALETTE_NODE_TYPES = [
   'template',
   'ask_question',
   'whatsapp_form',
-  'payment',
   // Actions tab, in spec order
   'save_attribute',
   'add_tag',
-  'google_sheet',
-  'meta_capi',
   'time_delay',
   'webhook',
   'condition',
 ] as const
 
 export type PaletteNodeType = (typeof PALETTE_NODE_TYPES)[number]
+
+/** Node types removed from the builder palette. Existing saved rows keep
+ *  loading as inert "Removed node type" cards so no data is ever lost,
+ *  while creating new ones is rejected by the API. */
+export const REMOVED_NODE_TYPES = ['payment', 'google_sheet', 'meta_capi'] as const
+export type RemovedNodeType = (typeof REMOVED_NODE_TYPES)[number]
 
 /** Legacy step types still stored on pre-canvas automations. They stay
  *  first-class node types so existing step trees round-trip losslessly. */
@@ -70,14 +73,28 @@ export const LEGACY_NODE_TYPES = [
   'close_conversation',
 ] as const
 
-export type AutomationNodeType = 'starting_step' | PaletteNodeType | (typeof LEGACY_NODE_TYPES)[number]
+export type AutomationNodeType =
+  | 'starting_step'
+  | PaletteNodeType
+  | RemovedNodeType
+  | (typeof LEGACY_NODE_TYPES)[number]
+
+export function isRemovedNodeType(v: unknown): v is RemovedNodeType {
+  return (REMOVED_NODE_TYPES as readonly string[]).includes(v as string)
+}
 
 export function isAutomationNodeType(v: unknown): v is AutomationNodeType {
   return (
     v === 'starting_step' ||
     (PALETTE_NODE_TYPES as readonly string[]).includes(v as string) ||
+    (REMOVED_NODE_TYPES as readonly string[]).includes(v as string) ||
     (LEGACY_NODE_TYPES as readonly string[]).includes(v as string)
   )
+}
+
+/** True only for node types that may be newly created via the API/builder. */
+export function isCreatableAutomationNodeType(v: unknown): v is Exclude<AutomationNodeType, RemovedNodeType> {
+  return isAutomationNodeType(v) && !isRemovedNodeType(v)
 }
 
 // ------------------------------------------------------------
@@ -92,10 +109,26 @@ export interface MediaNodeConfig {
   url: string
   caption?: string
   filename?: string
+  size?: number
+  mime?: string
+  /** Browser-generated JPEG poster thumbnail URL for video nodes. */
+  poster_url?: string
 }
 
 export interface AudioNodeConfig {
   url: string
+  filename?: string
+  size?: number
+  mime?: string
+}
+
+/** Structured per-variable mapping for Template nodes — supports static
+ *  text, contact built-in field, contact custom field, or a captured
+ *  reply variable from an earlier Ask a Question node, with fallback. */
+export interface TemplateVarMapping {
+  type: 'static' | 'field' | 'custom_field' | 'variable'
+  value: string
+  fallback?: string
 }
 
 export interface TemplateNodeConfig {
@@ -106,6 +139,10 @@ export interface TemplateNodeConfig {
   body?: string[]
   headerText?: string
   buttonParams?: Record<string, string>
+  /** Structured variable mappings keyed by "1", "2"…, "header", "button.<idx>". */
+  varMappings?: Record<string, TemplateVarMapping>
+  /** Optional media header URL override for IMAGE/VIDEO/DOCUMENT templates. */
+  headerMediaUrl?: string
 }
 
 /** Ask a Question: sends `text`, parks the run, stores the contact's
@@ -205,12 +242,12 @@ export const AUTOMATION_NODE_META: Record<AutomationNodeType, AutomationNodeMeta
   template: { icon: FileText, color: 'indigo', category: 'messages', labelKey: 'template' },
   ask_question: { icon: CircleHelp, color: 'amber', category: 'messages', labelKey: 'ask_question' },
   whatsapp_form: { icon: ClipboardList, color: 'cyan', category: 'messages', labelKey: 'whatsapp_form' },
-  payment: { icon: CreditCard, color: 'orange', category: 'messages', labelKey: 'payment' },
+  payment: { icon: CreditCard, color: 'slate', category: 'legacy', labelKey: 'payment' },
   // ---- Actions palette (exact spec order) ----
   save_attribute: { icon: Save, color: 'violet', category: 'actions', labelKey: 'save_attribute' },
   add_tag: { icon: Tag, color: 'sky', category: 'actions', labelKey: 'add_tag' },
-  google_sheet: { icon: Sheet, color: 'green', category: 'actions', labelKey: 'google_sheet' },
-  meta_capi: { icon: Activity, color: 'blue', category: 'actions', labelKey: 'meta_capi' },
+  google_sheet: { icon: Sheet, color: 'slate', category: 'legacy', labelKey: 'google_sheet' },
+  meta_capi: { icon: Activity, color: 'slate', category: 'legacy', labelKey: 'meta_capi' },
   time_delay: { icon: Clock, color: 'amber', category: 'actions', labelKey: 'time_delay' },
   webhook: { icon: Webhook, color: 'cyan', category: 'actions', labelKey: 'webhook' },
   condition: { icon: GitBranch, color: 'rose', category: 'actions', labelKey: 'condition' },
@@ -237,14 +274,11 @@ export const MESSAGES_TAB_TYPES: PaletteNodeType[] = [
   'template',
   'ask_question',
   'whatsapp_form',
-  'payment',
 ]
 
 export const ACTIONS_TAB_TYPES: PaletteNodeType[] = [
   'save_attribute',
   'add_tag',
-  'google_sheet',
-  'meta_capi',
   'time_delay',
   'webhook',
   'condition',
@@ -272,22 +306,29 @@ export function blankPaletteConfig(type: PaletteNodeType): Record<string, unknow
       return { text: '', variable: '' }
     case 'whatsapp_form':
       return { flow_id: '' }
-    case 'payment':
-      return { amount: 0, currency: 'INR', description: '' }
     case 'save_attribute':
       return { field: '', value: '' }
     case 'add_tag':
       return { tag_id: '' }
-    case 'google_sheet':
-      return { spreadsheet: '', mapping: [] }
-    case 'meta_capi':
-      return { event_type: '', custom_data: [] }
     case 'time_delay':
       return { amount: 30, unit: 'minutes' }
     case 'webhook':
       return { url: '', method: 'POST', headers: {}, payload: '' }
     case 'condition':
-      return { subject: 'tag_presence', operand: '', value: '' }
+      return {
+        logic: 'and',
+        conditions: [
+          {
+            id:
+              typeof crypto !== 'undefined' && 'randomUUID' in crypto
+                ? crypto.randomUUID()
+                : `cond_${Date.now()}`,
+            attribute_id: '',
+            operator: 'equal',
+            value: '',
+          },
+        ],
+      }
     default:
       return assertNever(type)
   }
@@ -316,6 +357,6 @@ export interface AutomationEdgeRow {
   account_id: string
   source_node_id: string
   target_node_id: string
-  source_handle: 'yes' | 'no' | null
+  source_handle: 'yes' | 'no' | 'next' | null
   created_at?: string
 }

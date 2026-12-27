@@ -16,6 +16,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useUpdateNodeInternals,
   type Connection,
   type Edge as RfEdge,
   type EdgeProps,
@@ -26,13 +27,21 @@ import {
 } from "@xyflow/react"
 import "@xyflow/react/dist/style.css"
 import { useTranslations } from "next-intl"
-import { X } from "lucide-react"
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  MessageCircle,
+  X,
+  XCircle,
+} from "lucide-react"
 
 import { cn } from "@/lib/utils"
 import type { AutomationTriggerType } from "@/types"
 import type { InteractiveMessagePayload } from "@/lib/whatsapp/interactive"
 import {
   AUTOMATION_NODE_META,
+  isRemovedNodeType,
   LEGACY_NODE_TYPES,
   PALETTE_NODE_TYPES,
   type AutomationEdgeRow,
@@ -40,6 +49,13 @@ import {
   type AutomationNodeType,
 } from "@/lib/automations/graph-types"
 import { interactivePayloadPreviewText } from "@/lib/whatsapp/interactive"
+import { useResources } from "@/components/automations/automation-resources"
+import { ConditionEditor } from "@/components/automations/condition-editor"
+import {
+  NodeMediaLightbox,
+  NodeMediaPreview,
+  type LightboxPayload,
+} from "@/components/automations/node-media-preview"
 
 // ------------------------------------------------------------
 // The n8n-style automation canvas. Owns no graph state — the
@@ -53,7 +69,7 @@ export interface CanvasDropTarget {
   /** The handle the drag started from (always set — connections
    *  only originate at a source handle). */
   sourceNodeId: string
-  sourceHandle: "yes" | "no" | null
+  sourceHandle: "yes" | "no" | "next" | null
   /** Flow coordinates of the release point — the new node spawns here. */
   x: number
   y: number
@@ -70,12 +86,14 @@ interface AutomationCanvasProps {
   onConnect: (params: {
     source: string
     target: string
-    handle: "yes" | "no" | null
+    handle: "yes" | "no" | "next" | null
   }) => void
   onDropOnCanvas: (drop: CanvasDropTarget) => void
   onNodeDelete: (id: string) => void
   onEdgeDelete: (id: string) => void
   onNodeSelected: (id: string) => void
+  /** Inline node config update (used by the Condition card editor). */
+  onConfigChange?: (id: string, config: Record<string, unknown>) => void
   /** Bump `nonce` to pan/zoom the viewport onto `id` (used by the
    *  publish panel's "click an error → reveal that node" affordance). */
   focusNode?: { id: string; nonce: number } | null
@@ -93,7 +111,12 @@ export function AutomationCanvas(props: AutomationCanvasProps) {
 interface NodeData extends Record<string, unknown> {
   node: AutomationNodeRow
   triggerLabel?: string
+  /** 1-based ordinal for the "Message N" badge on Condition nodes. */
+  messageIndex?: number
   onDelete?: (id: string) => void
+  onSelect?: (id: string) => void
+  onConfigChange?: (id: string, config: Record<string, unknown>) => void
+  onOpenLightbox?: (item: LightboxPayload) => void
 }
 
 // Connection styling — every edge is a dotted dark-blue line (the branch
@@ -113,30 +136,38 @@ function AutomationCanvasInner({
   onNodeDelete,
   onEdgeDelete,
   onNodeSelected,
+  onConfigChange,
   focusNode,
 }: AutomationCanvasProps) {
   const t = useTranslations("Automations.builder")
   const reactFlow = useReactFlow()
+  const [lightboxItem, setLightboxItem] = useState<LightboxPayload | null>(null)
 
   const triggerLabel = t(`triggers.${triggerType}.label`)
 
-  // RF keeps per-node ephemeral state (drag position), so the
-  // controlled list is derived from the authoritative rows; selection
-  // is sourced from the `selectedId` prop rather than read back out of
-  // prior state (keeping the derivation a pure memo).
-  const derivedRfNodes = useMemo<RfNode<NodeData>[]>(
-    () =>
-      nodes.map((n) => ({
+  const derivedRfNodes = useMemo<RfNode<NodeData>[]>(() => {
+    let messageSeq = 0
+    return nodes.map((n) => {
+      const messageIndex = n.type === "starting_step" ? undefined : ++messageSeq
+      return {
         id: n.id,
         type: "automation",
         position: { x: n.position_x, y: n.position_y },
         // The starting step is the graph's anchor — never deletable.
         deletable: n.type !== "starting_step",
         selected: n.id === selectedId,
-        data: { node: n, triggerLabel, onDelete: onNodeDelete },
-      })),
-    [nodes, selectedId, triggerLabel, onNodeDelete],
-  )
+        data: {
+          node: n,
+          triggerLabel,
+          messageIndex,
+          onDelete: onNodeDelete,
+          onSelect: onNodeSelected,
+          onConfigChange,
+          onOpenLightbox: setLightboxItem,
+        },
+      }
+    })
+  }, [nodes, selectedId, triggerLabel, onNodeDelete, onNodeSelected, onConfigChange])
 
   const [rfNodes, setRfNodes] = useState<RfNode<NodeData>[]>(derivedRfNodes)
   useEffect(() => {
@@ -163,10 +194,12 @@ function AutomationCanvasInner({
         sourceHandle: e.source_handle ?? null,
         label:
           e.source_handle === "yes"
-            ? t("branches.yes")
+            ? "When True"
             : e.source_handle === "no"
-              ? t("branches.no")
-              : undefined,
+              ? "When False"
+              : e.source_handle === "next"
+                ? "Next Step"
+                : undefined,
         labelStyle: { fontSize: 10, fontWeight: 600 },
         data: { onEdgeDelete },
         style: {
@@ -193,7 +226,9 @@ function AutomationCanvasInner({
     (connection: Connection) => {
       if (!connection.source || !connection.target) return
       const handle =
-        connection.sourceHandle === "yes" || connection.sourceHandle === "no"
+        connection.sourceHandle === "yes" ||
+        connection.sourceHandle === "no" ||
+        connection.sourceHandle === "next"
           ? connection.sourceHandle
           : null
       onConnect({ source: connection.source, target: connection.target, handle })
@@ -215,8 +250,9 @@ function AutomationCanvasInner({
       })
       const handle =
         connectionState.fromHandle?.id === "yes" ||
-        connectionState.fromHandle?.id === "no"
-          ? (connectionState.fromHandle.id as "yes" | "no")
+        connectionState.fromHandle?.id === "no" ||
+        connectionState.fromHandle?.id === "next"
+          ? (connectionState.fromHandle.id as "yes" | "no" | "next")
           : null
       onDropOnCanvas({ sourceNodeId: fromNode.id, sourceHandle: handle, x: point.x, y: point.y })
     },
@@ -296,6 +332,7 @@ function AutomationCanvasInner({
           </p>
         </Panel>
       </ReactFlow>
+      <NodeMediaLightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
     </div>
   )
 }
@@ -307,19 +344,73 @@ function AutomationCanvasInner({
 
 function AutomationNodeCard({ data, selected }: NodeProps) {
   const t = useTranslations("Automations.builder")
-  const { node, triggerLabel, onDelete } = data as NodeData
+  const updateNodeInternals = useUpdateNodeInternals()
+  const resources = useResources()
+  const { node, triggerLabel, messageIndex, onDelete, onSelect, onConfigChange, onOpenLightbox } =
+    data as NodeData
   const type = node.type
   const meta = AUTOMATION_NODE_META[type] ?? AUTOMATION_NODE_META.send_message
   const Icon = meta.icon
   const hue = meta.color
   const isStart = type === "starting_step"
   const isCondition = type === "condition"
+  const isRemoved = isRemovedNodeType(type)
+  const cfg = node.config ?? {}
+
+  const mediaUrl = typeof cfg.url === "string" ? cfg.url : ""
+  const mediaKind =
+    cfg.media_kind === "video" || cfg.media_kind === "document" ? cfg.media_kind : "image"
+  const mediaPoster = typeof cfg.poster_url === "string" ? cfg.poster_url : undefined
+  const mediaCaption = typeof cfg.caption === "string" ? cfg.caption : undefined
+  const mediaFilename = typeof cfg.filename === "string" ? cfg.filename : undefined
+  const mediaSize = typeof cfg.size === "number" ? cfg.size : undefined
+  const conditionCount = Array.isArray(cfg.conditions) ? cfg.conditions.length : 0
+
+  // Re-measure handles whenever preview/condition content changes size so edges stay aligned.
+  useEffect(() => {
+    if (
+      type === "media" ||
+      type === "audio" ||
+      type === "template" ||
+      type === "whatsapp_form" ||
+      type === "condition"
+    ) {
+      updateNodeInternals(node.id)
+    }
+  }, [type, node.id, mediaUrl, mediaPoster, mediaCaption, mediaKind, conditionCount, updateNodeInternals])
+
+  // Live availability warnings for Template & WhatsApp Form nodes.
+  let warningText: string | null = null
+  if (type === "template" || type === "send_template") {
+    const tName = String(cfg.template_name ?? "").trim()
+    const tLang = String(cfg.language ?? "").trim() || "en_US"
+    if (tName && !resources.templatesLoading && !resources.templatesError) {
+      const ok = resources.templates.some(
+        (tm) => tm.name === tName && (tm.language ?? "en_US") === tLang,
+      )
+      if (!ok) warningText = "Template not available for the connected WhatsApp account"
+    }
+  } else if (type === "whatsapp_form") {
+    const fId = String(cfg.flow_id ?? "").trim()
+    if (fId && !resources.formsLoading && !resources.formsError) {
+      const ok = resources.publishedFlows.some((f) => f.id === fId)
+      if (!ok) warningText = "Form not available for the connected WhatsApp account"
+    }
+  }
+
+  const matchedFlowName =
+    type === "whatsapp_form" && cfg.flow_id
+      ? resources.publishedFlows.find((f) => f.id === String(cfg.flow_id))?.name
+      : undefined
 
   return (
     <div
       className={cn(
-        "bg-card group relative w-[240px] rounded-lg border border-l-4 px-3.5 py-3 text-left shadow-[0_2px_6px_rgba(0,0,0,0.18)] transition-[box-shadow,border-color]",
-        ACCENT_CLASS[hue]?.border ?? "border-l-border",
+        "group relative rounded-lg border border-l-4 px-3.5 py-3 text-left shadow-[0_2px_6px_rgba(0,0,0,0.18)] transition-[box-shadow,border-color]",
+        isCondition ? "w-[300px]" : "w-[248px]",
+        isRemoved
+          ? "border-dashed border-border border-l-slate-400 bg-muted/70 opacity-80"
+          : cn("bg-card", ACCENT_CLASS[hue]?.border ?? "border-l-border"),
         selected
           ? "ring-2 ring-primary/60"
           : "border-border hover:border-primary/40",
@@ -352,55 +443,158 @@ function AutomationNodeCard({ data, selected }: NodeProps) {
         <span
           className={cn(
             "flex h-8 w-8 shrink-0 items-center justify-center rounded-md",
-            ACCENT_CLASS[hue]?.chip ?? "bg-muted text-muted-foreground",
+            isRemoved
+              ? "bg-slate-500/15 text-slate-400"
+              : isCondition
+                ? "bg-emerald-500/10 text-emerald-500"
+                : (ACCENT_CLASS[hue]?.chip ?? "bg-muted text-muted-foreground"),
           )}
           aria-hidden
         >
-          <Icon className="h-4 w-4" />
+          {isCondition ? <MessageCircle className="h-4 w-4" /> : <Icon className="h-4 w-4" />}
         </span>
         <div className="min-w-0 flex-1">
-          <div
-            className={cn(
-              "truncate text-[10.5px] font-semibold uppercase tracking-wider",
-              ACCENT_CLASS[hue]?.text ?? "text-muted-foreground",
+          <div className="flex items-center gap-1.5">
+            {isCondition ? (
+              <>
+                <span className="truncate text-sm font-semibold text-foreground">Condition</span>
+                <span className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {`Message ${messageIndex ?? 1}`}
+                </span>
+              </>
+            ) : (
+              <div
+                className={cn(
+                  "truncate text-[10.5px] font-semibold uppercase tracking-wider",
+                  isRemoved ? "text-slate-400" : (ACCENT_CLASS[hue]?.text ?? "text-muted-foreground"),
+                )}
+              >
+                {isStart ? t("trigger") : isRemoved ? "Removed" : nodeCategoryLabel(t, type)}
+              </div>
             )}
-          >
-            {isStart ? t("trigger") : nodeCategoryLabel(t, type)}
           </div>
-          <div className="truncate text-sm font-medium text-foreground">
-            {nodeTitle(t, type)}
-          </div>
+          {!isCondition && (
+            <div className="truncate text-sm font-medium text-foreground">
+              {isRemoved ? "Removed node type" : nodeTitle(t, type)}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* One-line config summary so the canvas reads without opening panels. */}
-      <div className="text-muted-foreground mt-1.5 line-clamp-2 text-[11px] leading-snug">
-        {isStart ? (triggerLabel ?? "") : summarizeGraphNode(t, node)}
-      </div>
+      {/* Body / real media previews / inline condition builder */}
+      {isRemoved ? (
+        <p className="mt-1.5 text-[11px] leading-snug text-muted-foreground">
+          {type === "google_sheet"
+            ? "Google Sheet nodes have been removed. Delete this node to publish."
+            : type === "meta_capi"
+              ? "Meta Conversion API nodes have been removed. Delete this node to publish."
+              : "Payment nodes have been removed. Delete this node to publish."}
+        </p>
+      ) : isCondition ? (
+        <div className="mt-2.5">
+          <ConditionEditor
+            compact
+            config={cfg}
+            onChange={(next) => {
+              onConfigChange?.(node.id, next as unknown as Record<string, unknown>)
+              requestAnimationFrame(() => updateNodeInternals(node.id))
+            }}
+          />
+        </div>
+      ) : type === "media" ? (
+        <div className="mt-2">
+          <NodeMediaPreview
+            kind={mediaKind}
+            url={mediaUrl}
+            caption={mediaCaption}
+            filename={mediaFilename}
+            size={mediaSize}
+            posterUrl={mediaPoster}
+            compact
+            onOpenLightbox={onOpenLightbox}
+            onUploadClick={() => onSelect?.(node.id)}
+            onMediaLoad={() => updateNodeInternals(node.id)}
+          />
+        </div>
+      ) : type === "audio" ? (
+        <div className="mt-2">
+          <NodeMediaPreview
+            kind="audio"
+            url={mediaUrl}
+            filename={mediaFilename}
+            size={mediaSize}
+            compact
+            onUploadClick={() => onSelect?.(node.id)}
+            onReplace={() => onSelect?.(node.id)}
+            onMediaLoad={() => updateNodeInternals(node.id)}
+          />
+        </div>
+      ) : (
+        <div className="text-muted-foreground mt-1.5 line-clamp-2 text-[11px] leading-snug">
+          {isStart
+            ? (triggerLabel ?? "")
+            : matchedFlowName ?? summarizeGraphNode(t, node)}
+        </div>
+      )}
+
+      {warningText && (
+        <div className="mt-2 flex items-start gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] leading-tight text-amber-600 dark:text-amber-400">
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+          <span>{warningText}</span>
+        </div>
+      )}
 
       {isCondition ? (
-        // Two labeled source ports — the Yes/No branches.
-        <div className="border-border mt-2 flex flex-col gap-1 border-t pt-2">
-          {(["yes", "no"] as const).map((h) => (
-            <div
-              key={h}
-              className={cn(
-                "relative flex items-center justify-between gap-2 rounded px-1 py-0.5 text-[11px] font-semibold uppercase",
-                h === "yes" ? "text-emerald-400" : "text-rose-400",
-              )}
-            >
-              <span>{t(`branches.${h}`)}</span>
-              <Handle
-                type="source"
-                id={h}
-                position={Position.Right}
+        // Three stacked output handles bottom-right: When True, When False, Next Step.
+        <div className="border-border mt-2.5 flex flex-col gap-1 border-t pt-2">
+          {(
+            [
+              {
+                id: "yes",
+                label: "When True",
+                icon: CheckCircle2,
+                textClass: "text-emerald-600 dark:text-emerald-400",
+                dotClass: "!border-emerald-500 !bg-emerald-500",
+              },
+              {
+                id: "no",
+                label: "When False",
+                icon: XCircle,
+                textClass: "text-red-600 dark:text-red-400",
+                dotClass: "!border-red-500 !bg-red-500",
+              },
+              {
+                id: "next",
+                label: "Next Step",
+                icon: ArrowRight,
+                textClass: "text-muted-foreground",
+                dotClass: "!border-slate-400 !bg-slate-400",
+              },
+            ] as const
+          ).map((port) => {
+            const PortIcon = port.icon
+            return (
+              <div
+                key={port.id}
                 className={cn(
-                  "!bg-card !relative !top-auto !right-auto !h-2.5 !w-2.5 !translate-x-[14px] !transform-none !border-2",
-                  h === "yes" ? "!border-emerald-500" : "!border-rose-500",
+                  "relative flex items-center justify-end gap-1.5 rounded px-1 py-0.5 text-[11px] font-medium",
+                  port.textClass,
                 )}
-              />
-            </div>
-          ))}
+              >
+                <PortIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>{port.label}</span>
+                <Handle
+                  type="source"
+                  id={port.id}
+                  position={Position.Right}
+                  className={cn(
+                    "!relative !top-auto !right-auto !h-2.5 !w-2.5 !translate-x-[15px] !transform-none !border-2",
+                    port.dotClass,
+                  )}
+                />
+              </div>
+            )
+          })}
         </div>
       ) : (
         // Every other node: a single unlabeled source dot. No `id`, so
@@ -494,6 +688,7 @@ export function nodeTitle(
   type: AutomationNodeType,
 ): string {
   if (type === "starting_step") return t("nodeTypes.starting_step.label")
+  if (isRemovedNodeType(type)) return "Removed node type"
   if (LEGACY_ONLY.has(type)) return t(`steps.${type}`)
   return t(`nodeTypes.${type}.label`)
 }

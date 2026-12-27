@@ -137,6 +137,31 @@ BEGIN
       'idx_message_templates_waba_name_lang is missing — migration 061 did not apply';
   END IF;
 
+  -- Migration 062: whatsapp_flows.waba_id and Meta sync index
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'whatsapp_flows'
+      AND column_name = 'waba_id'
+  ) THEN
+    RAISE EXCEPTION
+      'whatsapp_flows.waba_id is missing — migration 062 did not apply';
+  END IF;
+  IF to_regclass('public.idx_whatsapp_flows_waba_meta_id') IS NULL THEN
+    RAISE EXCEPTION
+      'idx_whatsapp_flows_waba_meta_id is missing — migration 062 did not apply';
+  END IF;
+
+  -- Migration 063: Condition node 'next' handle allowed on edges/steps
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.automation_edges'::regclass
+      AND conname = 'automation_edges_source_handle_check'
+      AND pg_get_constraintdef(oid) LIKE '%next%'
+  ) THEN
+    RAISE EXCEPTION
+      'automation_edges_source_handle_check does not allow next — migration 063 did not apply';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;

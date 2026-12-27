@@ -7,6 +7,7 @@ import {
   MetaRejectedFlowError,
   WhatsAppNotConfiguredError,
   createWhatsAppFlow,
+  readAccountWabaId,
 } from '@/lib/whatsapp/flows-service';
 import type { WhatsAppFlow } from '@/types';
 
@@ -27,6 +28,16 @@ export async function GET() {
     // Read-only listing; a viewer may look but may not publish (RLS on
     // whatsapp_flows keeps INSERT at 'admin').
     const { supabase, accountId } = await requireRole('viewer');
+    const wabaId = await readAccountWabaId(supabase, accountId);
+
+    if (!wabaId) {
+      return NextResponse.json({
+        flows: [] as WhatsAppFlow[],
+        waba_id: null,
+        connected: false,
+        message: 'Connect your WhatsApp Business account first.',
+      });
+    }
 
     const { data, error } = await supabase
       .from('whatsapp_flows')
@@ -35,12 +46,18 @@ export async function GET() {
       // KB per row.
       .select(FLOW_SELECT)
       .eq('account_id', accountId)
+      .eq('waba_id', wabaId)
+      .is('removed_at', null)
       .order('created_at', { ascending: false });
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
-    return NextResponse.json({ flows: (data ?? []) as WhatsAppFlow[] });
+    return NextResponse.json({
+      flows: (data ?? []) as WhatsAppFlow[],
+      waba_id: wabaId,
+      connected: true,
+    });
   } catch (error) {
     return toErrorResponse(error);
   }

@@ -120,6 +120,18 @@ describe('automations/[id]/nodes tenancy', () => {
     expect(h.state.inserts).toHaveLength(0)
   })
 
+  it('POST rejects removed payment, google_sheet, and meta_capi nodes before writing', async () => {
+    h.state.callerAccountId = 'acc-old'
+    for (const removedType of ['payment', 'google_sheet', 'meta_capi']) {
+      const res = (await POST(postReq({ type: removedType }), {
+        params,
+      })) as unknown as { status: number; body: { error?: string } }
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/removed/i)
+    }
+    expect(h.state.inserts).toHaveLength(0)
+  })
+
   it('POST rejects a non-object config', async () => {
     h.state.callerAccountId = 'acc-old'
     const res = (await POST(postReq({ type: 'add_tag', config: [1, 2] }), {

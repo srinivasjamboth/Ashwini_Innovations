@@ -134,12 +134,21 @@ export async function collectPublishIssues(opts: {
           .filter(Boolean),
       ),
     )
+    const { data: cfg } = await admin
+      .from('whatsapp_config')
+      .select('waba_id')
+      .eq('account_id', accountId)
+      .maybeSingle()
+    const wabaId = (cfg as { waba_id?: string | null } | null)?.waba_id ?? null
+
     const published = new Set<string>()
-    if (flowIds.length > 0) {
+    if (flowIds.length > 0 && wabaId) {
       const { data, error } = await admin
         .from('whatsapp_flows')
         .select('id')
         .eq('account_id', accountId)
+        .eq('waba_id', wabaId)
+        .is('removed_at', null)
         .eq('status', 'published')
         .not('meta_flow_id', 'is', null)
         .in('id', flowIds)
@@ -152,7 +161,9 @@ export async function collectPublishIssues(opts: {
       if (!published.has(flowId)) {
         issues.push({
           path: `nodes.${n.id}.flow_id`,
-          message: "The selected form is no longer published and can't be sent",
+          message: !wabaId
+            ? 'Form not available — connect your WhatsApp Business account first'
+            : 'Form not available for the connected WhatsApp account',
           severity: 'error',
         })
       }

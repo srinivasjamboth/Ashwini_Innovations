@@ -143,7 +143,7 @@ describe('describeNode', () => {
     const ctx: TestContext = { ...emptyContext(), contact: { name: 'X', fields: {}, tagIds: [] } }
     const r = describeNode(node('c', 'condition', { subject: 'tag_presence', operand: 'tag-hot' }), ctx, baseResources)
     expect(r.nextHandle).toBe('no')
-    expect(r.system[0]?.text).toContain('No')
+    expect(r.system[0]?.text).toContain('When False')
   })
 
   it('empty required fields warn rather than crash', () => {
@@ -203,7 +203,7 @@ describe('end-to-end simulated walk (draft graph, no side effects)', () => {
     const step2 = walk(resolveNext(edges, 'q', null), ctx)
     expect(step2.out.join(' |')).toContain('Would save attribute: city = Mumbai')
     // condition had no tag → 'no' branch → time_delay → save → buttons
-    expect(step2.out.join(' |')).toContain('Condition → No')
+    expect(step2.out.join(' |')).toContain('Condition → When False')
     expect(step2.kind).toBe('buttons')
     expect(step2.pausedAt).toBe('b')
   })

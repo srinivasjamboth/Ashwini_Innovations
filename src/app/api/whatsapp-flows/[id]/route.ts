@@ -4,6 +4,7 @@ import {
   FLOW_SELECT,
   WhatsAppNotConfiguredError,
   deleteWhatsAppFlow,
+  readAccountWabaId,
 } from '@/lib/whatsapp/flows-service';
 import type { WhatsAppFlow } from '@/types';
 
@@ -23,12 +24,19 @@ export async function GET(
   try {
     const { id } = await params;
     const { supabase, accountId } = await requireRole('viewer');
+    const wabaId = await readAccountWabaId(supabase, accountId);
+
+    if (!wabaId) {
+      return NextResponse.json({ error: 'Form not found.' }, { status: 404 });
+    }
 
     const { data, error } = await supabase
       .from('whatsapp_flows')
       .select(`${FLOW_SELECT}, flow_json`)
       .eq('id', id)
       .eq('account_id', accountId)
+      .eq('waba_id', wabaId)
+      .is('removed_at', null)
       .maybeSingle();
 
     if (error) {

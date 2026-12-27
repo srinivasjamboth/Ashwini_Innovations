@@ -26,6 +26,7 @@ import { SettingsPanelHead } from './settings-panel-head';
 import { WhatsAppEmbeddedSignup } from './whatsapp-embedded-signup';
 import { WhatsAppStatusCard } from './whatsapp-status-card';
 import { WhatsAppBillingCard } from './whatsapp-billing-card';
+import { clearFormsCaches } from '@/lib/whatsapp/forms-client';
 import {
   Dialog,
   DialogContent,
@@ -422,6 +423,12 @@ export function WhatsAppConfig() {
         setPin('');
       }
 
+      if (data.waba_changed) {
+        // Trigger background template + forms sync immediately when switching/reconnecting WABA.
+        fetch('/api/whatsapp/templates/sync', { method: 'POST' }).catch(() => {});
+        fetch('/api/whatsapp-flows/sync', { method: 'POST' }).catch(() => {});
+        clearFormsCaches();
+      }
       if (accountId) await fetchConfig(accountId);
     } catch (err) {
       console.error('Save error:', err);
@@ -623,6 +630,13 @@ export function WhatsAppConfig() {
       toast.success(
         t('statusCard.setActiveDone', { number: phoneNumberId }),
       );
+      if (data.waba_changed) {
+        // Trigger background template + forms sync immediately when switching to a
+        // number under a different WABA so both pickers stay fresh.
+        fetch('/api/whatsapp/templates/sync', { method: 'POST' }).catch(() => {});
+        fetch('/api/whatsapp-flows/sync', { method: 'POST' }).catch(() => {});
+        clearFormsCaches();
+      }
       if (accountId) await fetchConfig(accountId);
     } catch (err) {
       console.error('Set active number failed:', err);

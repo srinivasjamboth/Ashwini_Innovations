@@ -12,9 +12,9 @@ export interface BuilderStepInput {
   id?: string
   step_type: string
   step_config: Record<string, unknown>
-  branches?: { yes?: BuilderStepInput[]; no?: BuilderStepInput[] }
+  branches?: { yes?: BuilderStepInput[]; no?: BuilderStepInput[]; next?: BuilderStepInput[] }
   // Legacy flat form (from template seeds):
-  branch?: 'yes' | 'no' | null
+  branch?: 'yes' | 'no' | 'next' | null
   parent_index?: number | null
 }
 
@@ -22,7 +22,7 @@ interface InsertRow {
   id: string
   automation_id: string
   parent_step_id: string | null
-  branch: 'yes' | 'no' | null
+  branch: 'yes' | 'no' | 'next' | null
   step_type: string
   step_config: Record<string, unknown>
   position: number
@@ -61,7 +61,7 @@ export async function insertSteps(
   function walk(
     steps: BuilderStepInput[],
     parentId: string | null,
-    branch: 'yes' | 'no' | null,
+    branch: 'yes' | 'no' | 'next' | null,
   ) {
     steps.forEach((s, idx) => {
       const id = s.id ?? uid()
@@ -77,6 +77,7 @@ export async function insertSteps(
       if (s.step_type === 'condition' && s.branches) {
         if (s.branches.yes) walk(s.branches.yes, id, 'yes')
         if (s.branches.no) walk(s.branches.no, id, 'no')
+        if (s.branches.next) walk(s.branches.next, id, 'next')
       }
     })
   }
@@ -113,13 +114,13 @@ function seedsToTree(seeds: BuilderStepInput[]): BuilderStepInput[] {
  */
 export interface BuilderStepNode extends BuilderStepInput {
   id: string
-  branches: { yes: BuilderStepNode[]; no: BuilderStepNode[] }
+  branches: { yes: BuilderStepNode[]; no: BuilderStepNode[]; next: BuilderStepNode[] }
 }
 
 interface DbStep {
   id: string
   parent_step_id: string | null
-  branch: 'yes' | 'no' | null
+  branch: 'yes' | 'no' | 'next' | null
   step_type: string
   step_config: Record<string, unknown>
   position: number
@@ -141,7 +142,7 @@ export async function loadStepsTree(automationId: string): Promise<BuilderStepNo
       id: row.id,
       step_type: row.step_type,
       step_config: row.step_config ?? {},
-      branches: { yes: [], no: [] },
+      branches: { yes: [], no: [], next: [] },
     })
   }
 
@@ -151,7 +152,7 @@ export async function loadStepsTree(automationId: string): Promise<BuilderStepNo
     if (row.parent_step_id) {
       const parent = byId.get(row.parent_step_id)
       if (parent) {
-        const bucket = (row.branch ?? 'yes') as 'yes' | 'no'
+        const bucket = (row.branch ?? 'yes') as 'yes' | 'no' | 'next'
         parent.branches[bucket].push(node)
       }
     } else {

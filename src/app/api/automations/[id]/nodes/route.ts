@@ -6,7 +6,7 @@ import {
   loadGraph,
   persistGraphAndSteps,
 } from '@/lib/automations/graph-store'
-import { isAutomationNodeType } from '@/lib/automations/graph-types'
+import { isCreatableAutomationNodeType, isRemovedNodeType } from '@/lib/automations/graph-types'
 
 // ------------------------------------------------------------
 // /api/automations/[id]/nodes — canvas node collection.
@@ -66,7 +66,13 @@ export async function POST(
   if (!body) return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
 
   const { type, config, position_x, position_y } = body
-  if (!isAutomationNodeType(type)) {
+  if (isRemovedNodeType(type)) {
+    return NextResponse.json(
+      { error: `node type "${String(type)}" has been removed and can no longer be created` },
+      { status: 400 },
+    )
+  }
+  if (!isCreatableAutomationNodeType(type)) {
     return NextResponse.json({ error: `unknown node type: ${String(type)}` }, { status: 400 })
   }
   if (config !== undefined && (typeof config !== 'object' || config === null || Array.isArray(config))) {

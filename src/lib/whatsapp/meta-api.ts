@@ -1821,3 +1821,58 @@ export async function deleteFlow(args: DeleteFlowArgs): Promise<void> {
     await throwMetaError(response, `Meta API error: ${response.status}`)
   }
 }
+
+export interface MetaFlowSummary {
+  id: string
+  name: string
+  status: string
+  categories?: string[]
+  validation_errors?: unknown[]
+}
+
+export interface ListWabaFlowsResult {
+  flows: MetaFlowSummary[]
+  truncated: boolean
+}
+
+/**
+ * List all WhatsApp Flows under a WABA, following Meta's `paging.next`
+ * cursor to completion. Throws on any non-OK page so callers can keep
+ * their local cache untouched instead of hiding flows after a partial read.
+ */
+export async function listWabaFlows(args: {
+  wabaId: string
+  accessToken: string
+  pageCap?: number
+}): Promise<ListWabaFlowsResult> {
+  const { wabaId, accessToken, pageCap = 20 } = args
+  const flows: MetaFlowSummary[] = []
+  let nextUrl: string | null =
+    `${META_API_BASE}/${wabaId}/flows?limit=100&fields=id,name,status,categories`
+  let pageCount = 0
+
+  while (nextUrl && pageCount < pageCap) {
+    pageCount++
+    const response: Response = await fetch(nextUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    if (!response.ok) {
+      await throwMetaError(response, `Meta API error: ${response.status}`)
+    }
+    const body = (await response.json()) as {
+      data?: MetaFlowSummary[]
+      paging?: { next?: string }
+    }
+    if (Array.isArray(body.data)) {
+      for (const item of body.data) {
+        if (item?.id) flows.push(item)
+      }
+    }
+    nextUrl = body.paging?.next ?? null
+  }
+
+  return {
+    flows,
+    truncated: pageCount >= pageCap && nextUrl !== null,
+  }
+}

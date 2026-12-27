@@ -211,6 +211,19 @@ export function AutomationBuilder({ initial }: { initial: BuilderInitial }) {
     [graph.nodes, selectedId],
   )
 
+  const flowVariables = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          graph.nodes
+            .filter((n) => n.type === "ask_question")
+            .map((n) => String((n.config ?? {}).variable ?? "").trim())
+            .filter(Boolean),
+        ),
+      ),
+    [graph.nodes],
+  )
+
   // ------------------------------------------------------------
   // Local graph mutators (optimistic; server mirror where editing)
   // ------------------------------------------------------------
@@ -283,7 +296,7 @@ export function AutomationBuilder({ initial }: { initial: BuilderInitial }) {
   function handleConnect(params: {
     source: string
     target: string
-    handle: "yes" | "no" | null
+    handle: "yes" | "no" | "next" | null
   }) {
     const { source, target, handle } = params
     if (source === target) return
@@ -647,9 +660,11 @@ export function AutomationBuilder({ initial }: { initial: BuilderInitial }) {
         </Button>
       </header>
 
-      {/* Canvas */}
-      <div className="relative min-h-0 flex-1">
-        <ResourcesProvider>
+      {/* Canvas + Pickers share ONE ResourcesProvider so NodeConfigPanel
+          (Templates, Forms, Attributes, Tags, Agents, Pipelines) always
+          reads live account-scoped data instead of the empty default context. */}
+      <ResourcesProvider flowVariables={flowVariables}>
+        <div className="relative min-h-0 flex-1">
           <AutomationCanvas
             nodes={graph.nodes}
             edges={graph.edges}
@@ -661,6 +676,7 @@ export function AutomationBuilder({ initial }: { initial: BuilderInitial }) {
             onNodeDelete={handleNodeDelete}
             onEdgeDelete={handleEdgeDelete}
             onNodeSelected={setSelectedId}
+            onConfigChange={handleConfigChange}
             focusNode={focus}
           />
           {testing && testGraph && (
@@ -672,7 +688,6 @@ export function AutomationBuilder({ initial }: { initial: BuilderInitial }) {
               triggerConfig={top.trigger_config}
             />
           )}
-        </ResourcesProvider>
 
         {results && (
           <div className="absolute inset-x-0 bottom-0 z-30 flex justify-center p-3 sm:p-4">
@@ -760,16 +775,17 @@ export function AutomationBuilder({ initial }: { initial: BuilderInitial }) {
         onPick={(type) => void createNodeAtDrop(type)}
       />
 
-      <NodeConfigPanel
-        node={selectedNode}
-        triggerType={top.trigger_type}
-        triggerConfig={top.trigger_config}
-        onTriggerTypeChange={(v) => patchTop("trigger_type", v)}
-        onTriggerConfigChange={(c) => patchTop("trigger_config", c)}
-        onConfigChange={handleConfigChange}
-        onDelete={handleNodeDelete}
-        onClose={() => setSelectedId(null)}
-      />
+        <NodeConfigPanel
+          node={selectedNode}
+          triggerType={top.trigger_type}
+          triggerConfig={top.trigger_config}
+          onTriggerTypeChange={(v) => patchTop("trigger_type", v)}
+          onTriggerConfigChange={(c) => patchTop("trigger_config", c)}
+          onConfigChange={handleConfigChange}
+          onDelete={handleNodeDelete}
+          onClose={() => setSelectedId(null)}
+        />
+      </ResourcesProvider>
     </div>
   )
 }

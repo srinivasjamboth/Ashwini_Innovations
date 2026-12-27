@@ -639,6 +639,9 @@ export async function POST(request: Request) {
       }
     }
 
+    const prevWabaId = (existing as { waba_id?: string | null } | null)?.waba_id ?? null
+    const wabaChanged = prevWabaId !== (waba_id || null)
+
     if (registrationError) {
       // Save succeeded but the number isn't actually live. Return
       // 200 with a structured error so the UI can show the specific
@@ -653,6 +656,8 @@ export async function POST(request: Request) {
         phone_info: phoneInfo,
         phone_numbers: syncedNumbers,
         phone_numbers_empty,
+        waba_id: waba_id || null,
+        waba_changed: wabaChanged,
       })
     }
 
@@ -668,6 +673,8 @@ export async function POST(request: Request) {
       phone_info: phoneInfo,
       phone_numbers: syncedNumbers,
       phone_numbers_empty,
+      waba_id: waba_id || null,
+      waba_changed: wabaChanged,
     })
   } catch (error) {
     console.error('Error in WhatsApp config POST:', error)

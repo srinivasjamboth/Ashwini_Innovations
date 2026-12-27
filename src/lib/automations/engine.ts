@@ -29,6 +29,12 @@ import { firstScreenIdOf } from '@/lib/whatsapp/flow-json'
 import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
 import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder'
+import {
+  evaluateMultiCondition,
+  isBuiltinContactAttribute,
+  isMultiConditionConfig,
+  type ConditionBranch,
+} from './condition'
 
 /**
  * `automation_pending_executions.kind` marker for Ask-a-Question runs
@@ -368,7 +374,7 @@ interface ExecuteArgs {
   contactId: string | null
   context: AutomationContext
   parentStepId: string | null
-  branch: 'yes' | 'no' | null
+  branch: ConditionBranch | null
   startPosition: number
   logId: string | null
   triggerEvent: string
@@ -442,19 +448,19 @@ async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
     try {
       if (step.step_type === 'condition') {
         const cfg = step.step_config as ConditionStepConfig
-        const taken = await evaluateCondition(cfg, args)
+        const { branch, reason } = await evaluateCondition(cfg, args)
         results.push({
           step_id: step.id,
           step_type: 'condition',
           status: 'success',
-          detail: `branch=${taken ? 'yes' : 'no'}`,
+          detail: `branch=${branch} (${reason})`,
         })
         // Recurse into the chosen branch at position 0 (children use their
         // own ordering within the branch scope).
         await executeStepsFrom({
           ...args,
           parentStepId: step.id,
-          branch: taken ? 'yes' : 'no',
+          branch,
           startPosition: 0,
           logId: args.logId,
         })
@@ -591,14 +597,93 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       // `{{ message.text }}`, resolved exactly like send_message text.
       const fill = (v: string) => interpolate(v, args)
 
-      // Meta templates use positional {{1}}, {{2}}, … placeholders, so
-      // body values MUST stay in strict numeric order. The legacy
-      // `variables` map (keyed "1", "2", …) is sorted numerically — a
-      // lexicographic sort of "1", "2", …, "10" scrambles any template
-      // with ≥10 variables. New authoring writes the `body` array directly.
+      // When structured varMappings are present (fixed text, contact field,
+      // contact attribute, or Ask-a-Question reply + fallback), load the
+      // contact/custom values lazily once so sends resolve per recipient.
       let body: string[] | undefined
-      if (Array.isArray(cfg.body)) {
+      let headerText: string | undefined = cfg.headerText ? fill(cfg.headerText) : undefined
+      let buttonParams: Record<number, string> | undefined = cfg.buttonParams
+        ? Object.fromEntries(
+            Object.entries(cfg.buttonParams).map(([k, v]) => [Number(k), fill(String(v))]),
+          )
+        : undefined
+      const missingKeys: string[] = []
+
+      if (cfg.varMappings && Object.keys(cfg.varMappings).length > 0) {
+        const mappings = cfg.varMappings
+        const needsContact = Object.values(mappings).some((m) => m.type === 'field')
+        const customFieldIds = Array.from(
+          new Set(
+            Object.values(mappings)
+              .filter((m) => m.type === 'custom_field' && m.value)
+              .map((m) => m.value),
+          ),
+        )
+        let contactRow: Record<string, unknown> | null = null
+        if (needsContact) {
+          const { data } = await db
+            .from('contacts')
+            .select('name, phone, email, company')
+            .eq('id', args.contactId)
+            .eq('account_id', args.automation.account_id)
+            .maybeSingle()
+          contactRow = (data as Record<string, unknown> | null) ?? null
+        }
+        const customMap = new Map<string, string>()
+        if (customFieldIds.length > 0) {
+          const { data: vals } = await db
+            .from('contact_custom_values')
+            .select('custom_field_id, value')
+            .eq('contact_id', args.contactId)
+            .in('custom_field_id', customFieldIds)
+          for (const row of (vals ?? []) as Array<{ custom_field_id: string; value?: string | null }>) {
+            if (row.value != null) customMap.set(row.custom_field_id, String(row.value))
+          }
+        }
+
+        const resolveMapped = (
+          m: { type: 'static' | 'field' | 'custom_field' | 'variable'; value: string; fallback?: string },
+          label: string,
+        ): string => {
+          let resolved = ''
+          if (m.type === 'static') {
+            resolved = fill(m.value ?? '')
+          } else if (m.type === 'field') {
+            const raw = contactRow?.[m.value]
+            resolved = raw == null ? '' : String(raw)
+          } else if (m.type === 'custom_field') {
+            resolved = customMap.get(m.value) ?? ''
+          } else if (m.type === 'variable') {
+            const raw = args.context.vars?.[m.value]
+            resolved = raw == null ? '' : String(raw)
+          }
+          const finalValue = resolved.trim() ? resolved : (m.fallback ? fill(m.fallback) : '')
+          if (!finalValue.trim()) missingKeys.push(label)
+          return finalValue
+        }
+
+        const bodyKeys = Object.keys(mappings)
+          .filter((k) => /^\d+$/.test(k))
+          .sort((a, b) => Number(a) - Number(b))
+        if (bodyKeys.length > 0) {
+          body = bodyKeys.map((k) => resolveMapped(mappings[k], `body {{${k}}}`))
+        }
+        if (mappings.header) {
+          headerText = resolveMapped(mappings.header, 'header {{1}}')
+        }
+        const btnKeys = Object.keys(mappings).filter((k) => /^button\.\d+$/.test(k))
+        if (btnKeys.length > 0) {
+          buttonParams = { ...(buttonParams ?? {}) }
+          for (const k of btnKeys) {
+            const idx = Number(k.split('.')[1])
+            buttonParams[idx] = resolveMapped(mappings[k], `button ${idx + 1} {{1}}`)
+          }
+        }
+      } else if (Array.isArray(cfg.body)) {
         body = cfg.body.map(fill)
+        body.forEach((v, i) => {
+          if (!v.trim()) missingKeys.push(`body {{${i + 1}}}`)
+        })
       } else if (cfg.variables) {
         body = Object.keys(cfg.variables)
           .sort((a, b) => {
@@ -614,15 +699,17 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
           .map((k) => fill(String(cfg.variables![k])))
       }
 
-      const buttonParams = cfg.buttonParams
-        ? Object.fromEntries(
-            Object.entries(cfg.buttonParams).map(([k, v]) => [Number(k), fill(String(v))]),
-          )
-        : undefined
+      // Broadcast safety rule: never send a template with missing required parameters.
+      if (missingKeys.length > 0) {
+        const reason = `skipped template "${cfg.template_name}": missing required parameter(s) (${missingKeys.join(', ')})`
+        console.warn(`[automations] ${reason}`)
+        return reason
+      }
 
       const messageParams: SendTimeParams = {
         body,
-        headerText: cfg.headerText ? fill(cfg.headerText) : undefined,
+        headerText: headerText || undefined,
+        headerMediaUrl: cfg.headerMediaUrl?.trim() || undefined,
         buttonParams,
       }
 
@@ -664,18 +751,28 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       const cfg = step.step_config as SendFlowStepConfig
       if (!args.contactId) throw new Error('send_flow needs a contact')
       if (!cfg.flow_id) throw new Error('send_flow needs flow_id')
-      // Resolve the form through the account so a forged/config-stale
-      // id can't send another tenant's Flow. Only published rows with a
-      // Meta id are sendable — same filter as the authoring dropdown.
+      // Resolve the form through the account AND currently connected WABA
+      // so a forged/stale id can't send another WABA's Flow. Only published,
+      // non-removed rows with a Meta id are sendable.
+      const { data: waCfg } = await db
+        .from('whatsapp_config')
+        .select('waba_id')
+        .eq('account_id', args.automation.account_id)
+        .maybeSingle()
+      const wabaId = (waCfg as { waba_id?: string | null } | null)?.waba_id ?? null
+      if (!wabaId) throw new Error('send_flow: WhatsApp Business account not connected')
+
       const { data: form, error: formErr } = await db
         .from('whatsapp_flows')
         .select('id, name, meta_flow_id, flow_json')
         .eq('id', cfg.flow_id)
         .eq('account_id', args.automation.account_id)
+        .eq('waba_id', wabaId)
+        .is('removed_at', null)
         .eq('status', 'published')
         .maybeSingle()
       if (formErr) throw new Error(`flow lookup failed: ${formErr.message}`)
-      if (!form?.meta_flow_id) throw new Error('send_flow: published form not found')
+      if (!form?.meta_flow_id) throw new Error('send_flow: published form not found for connected WABA')
       const firstScreen = firstScreenIdOf(
         (form.flow_json as { screens?: unknown } | null)?.screens,
       )
@@ -892,14 +989,27 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
     // validation + persistence are complete; the chain simply continues
     // past them, with the log carrying why. Replace these arms with real
     // sends once the integrations land.
-    case 'google_sheet':
-      return 'skipped: no Google Sheet integration configured'
+    case 'google_sheet': {
+      const msg = 'skipped removed node type "google_sheet" — continuing to next step'
+      console.warn(`[automations] ${msg}`)
+      return msg
+    }
 
-    case 'meta_capi':
-      return 'skipped: no Meta Conversion API integration configured'
+    case 'meta_capi': {
+      const msg = 'skipped removed node type "meta_capi" — continuing to next step'
+      console.warn(`[automations] ${msg}`)
+      return msg
+    }
 
-    case 'noop':
+    case 'noop': {
+      const removed = (step.step_config as { skipped_removed?: unknown } | null)?.skipped_removed
+      if (removed) {
+        const msg = `skipped removed node type "${String(removed)}" — continuing to next step`
+        console.warn(`[automations] ${msg}`)
+        return msg
+      }
       return 'no-op'
+    }
 
     default:
       return `unknown step: ${step.step_type}`
@@ -1029,25 +1139,73 @@ export function triggerMatches(automation: Automation, ctx: AutomationContext | 
   return true
 }
 
-async function evaluateCondition(cfg: ConditionStepConfig, args: ExecuteArgs): Promise<boolean> {
+async function evaluateCondition(
+  cfg: ConditionStepConfig,
+  args: ExecuteArgs,
+): Promise<{ branch: ConditionBranch; reason: string }> {
   const db = supabaseAdmin()
+
+  if (isMultiConditionConfig(cfg)) {
+    if (!args.contactId) {
+      return { branch: 'next', reason: 'no contact in context → Next Step' }
+    }
+    const attrIds = Array.from(
+      new Set(cfg.conditions.map((r) => (r.attribute_id ?? '').trim()).filter(Boolean)),
+    )
+    const builtinIds = attrIds.filter(isBuiltinContactAttribute)
+    const customIds = attrIds
+      .filter((id) => !isBuiltinContactAttribute(id))
+      .map((id) => (id.startsWith('custom:') ? id.slice('custom:'.length) : id))
+
+    const valueMap = new Map<string, string | number | null>()
+
+    if (builtinIds.length > 0) {
+      const { data: contactRow } = await db
+        .from('contacts')
+        .select(builtinIds.join(','))
+        .eq('id', args.contactId)
+        .eq('account_id', args.automation.account_id)
+        .maybeSingle()
+      const rec = (contactRow ?? null) as Record<string, string | number | null> | null
+      if (rec) {
+        for (const col of builtinIds) {
+          if (rec[col] !== undefined && rec[col] !== null) {
+            valueMap.set(col, rec[col])
+          }
+        }
+      }
+    }
+
+    if (customIds.length > 0) {
+      const { data: customRows } = await db
+        .from('contact_custom_values')
+        .select('custom_field_id, value')
+        .eq('contact_id', args.contactId)
+        .in('custom_field_id', customIds)
+      for (const row of (customRows ?? []) as Array<{ custom_field_id: string; value: string | number | null }>) {
+        if (row.value !== undefined && row.value !== null) {
+          valueMap.set(row.custom_field_id, row.value)
+          valueMap.set(`custom:${row.custom_field_id}`, row.value)
+        }
+      }
+    }
+
+    return evaluateMultiCondition(cfg, (attrId) => valueMap.get(attrId))
+  }
+
   switch (cfg.subject) {
     case 'tag_presence': {
-      if (!args.contactId || !cfg.operand) return false
-      // contact_tags has no account_id column (its RLS keys off the parent
-      // contact), so tenant scoping here relies on the contact-ownership
-      // guard in runAutomationsForTrigger.
+      if (!args.contactId || !cfg.operand) return { branch: 'no', reason: 'missing contact or tag' }
       const { count } = await db
         .from('contact_tags')
         .select('id', { count: 'exact', head: true })
         .eq('contact_id', args.contactId)
         .eq('tag_id', cfg.operand)
-      return (count ?? 0) > 0
+      const ok = (count ?? 0) > 0
+      return { branch: ok ? 'yes' : 'no', reason: ok ? 'has tag' : 'does not have tag' }
     }
     case 'contact_field': {
-      if (!args.contactId || !cfg.operand) return false
-      // Scope to the account so the condition can't be turned into a
-      // cross-tenant read oracle via the service-role client.
+      if (!args.contactId || !cfg.operand) return { branch: 'no', reason: 'missing contact or field' }
       const { data } = await db
         .from('contacts')
         .select(cfg.operand)
@@ -1055,17 +1213,20 @@ async function evaluateCondition(cfg: ConditionStepConfig, args: ExecuteArgs): P
         .eq('account_id', args.automation.account_id)
         .maybeSingle()
       const v = (data as Record<string, unknown> | null)?.[cfg.operand]
-      return v != null && String(v) === String(cfg.value ?? '')
+      if (v === undefined || v === null) {
+        return { branch: 'next', reason: `field "${cfg.operand}" unset → Next Step` }
+      }
+      const ok = String(v) === String(cfg.value ?? '')
+      return { branch: ok ? 'yes' : 'no', reason: `${cfg.operand}=${String(v)}` }
     }
     case 'message_content': {
       const text = (args.context.message_text ?? '').toString()
-      return text.toLowerCase().includes((cfg.value ?? '').toLowerCase())
+      const ok = text.toLowerCase().includes((cfg.value ?? '').toLowerCase())
+      return { branch: ok ? 'yes' : 'no', reason: ok ? 'message matched' : 'message did not match' }
     }
     case 'time_of_day': {
-      // operand form "HH:mm-HH:mm" — true if now is within that window
-      // (supports over-midnight ranges like "18:00-09:00").
       const [from, to] = (cfg.operand ?? '').split('-')
-      if (!from || !to) return false
+      if (!from || !to) return { branch: 'no', reason: 'invalid time window' }
       const now = new Date()
       const mins = now.getHours() * 60 + now.getMinutes()
       const parse = (s: string) => {
@@ -1074,10 +1235,11 @@ async function evaluateCondition(cfg: ConditionStepConfig, args: ExecuteArgs): P
       }
       const f = parse(from)
       const t = parse(to)
-      return f <= t ? mins >= f && mins < t : mins >= f || mins < t
+      const ok = f <= t ? mins >= f && mins < t : mins >= f || mins < t
+      return { branch: ok ? 'yes' : 'no', reason: ok ? 'within window' : 'outside window' }
     }
     default:
-      return false
+      return { branch: 'no', reason: 'unknown condition subject' }
   }
 }
 

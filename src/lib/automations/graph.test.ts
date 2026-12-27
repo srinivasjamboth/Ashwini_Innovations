@@ -122,7 +122,7 @@ describe("compileGraphToSteps", () => {
     expect(steps.map((s) => s.step_config.tag_id)).toEqual(["A", "B"])
   })
 
-  it("maps the payment palette node to a summary text message", () => {
+  it("compiles a legacy payment node to a skipped noop", () => {
     const nodes = [
       mkNode("s", "starting_step"),
       mkNode("p", "payment", { amount: 12.5, currency: "usd", description: "Order #9" }),
@@ -130,8 +130,8 @@ describe("compileGraphToSteps", () => {
     const edges = [mkEdge("e1", "s", "p")]
 
     const steps = compileGraphToSteps(nodes, edges)
-    expect(steps[0].step_type).toBe("send_message")
-    expect((steps[0].step_config as { text: string }).text).toBe(paymentText({ amount: 12.5, currency: "usd", description: "Order #9" }))
+    expect(steps[0].step_type).toBe("noop")
+    expect((steps[0].step_config as { skipped_removed: string }).skipped_removed).toBe("payment")
   })
 })
 
@@ -236,7 +236,7 @@ describe("validateGraphConfig", () => {
     expect(issues.some((i) => i.path.endsWith(".yes"))).toBe(false)
   })
 
-  it("enforces per-node required config fields", () => {
+  it("enforces per-node required config fields and blocks removed payment nodes", () => {
     const nodes = [
       mkNode("s", "starting_step"),
       mkNode("w", "webhook", { url: "not-a-url", method: "POST" }),
@@ -246,8 +246,7 @@ describe("validateGraphConfig", () => {
     const edges = [mkEdge("e1", "s", "w"), mkEdge("e2", "w", "p"), mkEdge("e3", "p", "q")]
     const issues = validateGraphConfig(nodes, edges)
     expect(issues.some((i) => i.path === "nodes.w.url")).toBe(true)
-    expect(issues.some((i) => i.path === "nodes.p.amount")).toBe(true)
-    expect(issues.some((i) => i.path === "nodes.p.currency")).toBe(true)
+    expect(issues.some((i) => i.path === "nodes.p" && /Removed node type/i.test(i.message))).toBe(true)
     expect(issues.some((i) => i.path === "nodes.q.variable")).toBe(true)
   })
 

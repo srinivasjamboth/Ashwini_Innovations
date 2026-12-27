@@ -27,6 +27,11 @@ import {
   type TestContact,
   type TestContext,
 } from "@/lib/automations/test-walk"
+import {
+  NodeMediaLightbox,
+  NodeMediaPreview,
+  type LightboxPayload,
+} from "@/components/automations/node-media-preview"
 
 // ------------------------------------------------------------
 // Test-mode chat simulator (SidePanel).
@@ -88,6 +93,7 @@ export function FlowTestPanel({
   const [contactChoices, setContactChoices] = useState<ContactChoice[]>([])
   const [selectedContactId, setSelectedContactId] = useState("")
   const [loadingContact, setLoadingContact] = useState(false)
+  const [lightboxItem, setLightboxItem] = useState<LightboxPayload | null>(null)
   // Condition-evaluation contact data. Held as STATE (so the editors can
   // render/modify it) and mirrored into ctxRef so the imperative walk
   // reads the latest snapshot at evaluate time.
@@ -269,20 +275,24 @@ export function FlowTestPanel({
     setLoadingContact(true)
     const supabase = createClient()
     const [{ data: c }, { data: tags }, { data: vals }] = await Promise.all([
-      supabase.from("contacts").select("name, email, company").eq("id", cid).maybeSingle(),
+      supabase.from("contacts").select("name, email, company, phone").eq("id", cid).maybeSingle(),
       supabase.from("contact_tags").select("tag_id").eq("contact_id", cid),
       supabase.from("contact_custom_values").select("custom_field_id, value").eq("contact_id", cid),
     ])
-    const fields: Record<string, string | number | null> = {
-      name: (c as { name?: string } | null)?.name ?? null,
-      email: (c as { email?: string } | null)?.email ?? null,
-      company: (c as { company?: string } | null)?.company ?? null,
-    }
-    for (const v of (vals as { custom_field_id: string; value?: string }[] | null) ?? []) {
-      fields[`custom:${v.custom_field_id}`] = v.value ?? null
+    const contactRec = (c as { name?: string | null; email?: string | null; company?: string | null; phone?: string | null } | null)
+    const fields: Record<string, string | number | null> = {}
+    if (contactRec?.name != null) fields.name = contactRec.name
+    if (contactRec?.email != null) fields.email = contactRec.email
+    if (contactRec?.company != null) fields.company = contactRec.company
+    if (contactRec?.phone != null) fields.phone = contactRec.phone
+    for (const v of (vals as { custom_field_id: string; value?: string | null }[] | null) ?? []) {
+      if (v.value !== undefined && v.value !== null) {
+        fields[v.custom_field_id] = v.value
+        fields[`custom:${v.custom_field_id}`] = v.value
+      }
     }
     applyContact({
-      name: (c as { name?: string } | null)?.name ?? cid,
+      name: contactRec?.name ?? cid,
       fields,
       tagIds: ((tags as { tag_id: string }[] | null) ?? []).map((r) => r.tag_id),
     })
@@ -398,7 +408,7 @@ export function FlowTestPanel({
             </p>
           )}
           {items.map((item, i) => (
-            <ChatRow key={i} item={item} t={t} />
+            <ChatRow key={i} item={item} onOpenLightbox={setLightboxItem} t={t} />
           ))}
           {ended && (
             <p className="text-muted-foreground pt-1 text-center text-[11px] italic">{ended}</p>
@@ -450,6 +460,7 @@ export function FlowTestPanel({
           )}
         </div>
       </aside>
+      <NodeMediaLightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
     </div>
   )
 }
@@ -460,9 +471,11 @@ export function FlowTestPanel({
 
 function ChatRow({
   item,
+  onOpenLightbox,
   t,
 }: {
   item: ChatItem
+  onOpenLightbox: (item: LightboxPayload) => void
   t: ReturnType<typeof useTranslations>
 }) {
   if (item.role === "user") {
@@ -497,7 +510,7 @@ function ChatRow({
   return (
     <div className="flex justify-start">
       <div className="bg-background max-w-[85%] rounded-2xl rounded-bl-sm border border-border px-3 py-2 text-sm shadow-sm">
-        <BotBubbleView bubble={item.bubble} t={t} />
+        <BotBubbleView bubble={item.bubble} onOpenLightbox={onOpenLightbox} t={t} />
       </div>
     </div>
   )
@@ -505,9 +518,11 @@ function ChatRow({
 
 function BotBubbleView({
   bubble,
+  onOpenLightbox,
   t,
 }: {
   bubble: BotBubble
+  onOpenLightbox: (item: LightboxPayload) => void
   t: ReturnType<typeof useTranslations>
 }) {
   switch (bubble.type) {
@@ -581,33 +596,27 @@ function BotBubbleView({
     case "media":
       return (
         <div className="space-y-1.5">
-          {bubble.url ? (
-            bubble.kind === "image" ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={bubble.url} alt="" className="max-h-56 w-full rounded-lg object-cover" />
-            ) : bubble.kind === "video" ? (
-              <video src={bubble.url} controls className="max-h-56 w-full rounded-lg" />
-            ) : (
-              <a
-                href={bubble.url}
-                target="_blank"
-                rel="noreferrer"
-                className="text-primary block rounded-lg border border-border bg-muted/40 px-2 py-2 text-xs font-medium"
-              >
-                📄 {bubble.filename || t("document")}
-              </a>
-            )
-          ) : (
-            <p className="text-muted-foreground text-xs">{t("noMedia")}</p>
-          )}
-          {bubble.caption && <p className="whitespace-pre-wrap">{bubble.caption}</p>}
+          <NodeMediaPreview
+            kind={bubble.kind}
+            url={bubble.url}
+            caption={bubble.caption}
+            filename={bubble.filename}
+            size={bubble.size}
+            posterUrl={bubble.poster_url}
+            compact
+            onOpenLightbox={onOpenLightbox}
+          />
         </div>
       )
     case "audio":
-      return bubble.url ? (
-        <audio src={bubble.url} controls className="w-full" />
-      ) : (
-        <p className="text-muted-foreground text-xs">{t("noAudio")}</p>
+      return (
+        <NodeMediaPreview
+          kind="audio"
+          url={bubble.url}
+          filename={bubble.filename}
+          size={bubble.size}
+          compact
+        />
       )
     case "template":
       return (
@@ -793,7 +802,10 @@ function ManualContactEditor({
   tags: Record<string, string>
   t: ReturnType<typeof useTranslations>
 }) {
+  const { customFields } = useResources()
   const cols = Object.keys(contact.fields)
+  const labelFor = (col: string) =>
+    customFields.find((f) => f.id === col || `custom:${f.id}` === col)?.field_name ?? col
   return (
     <div className="mt-1.5 space-y-1.5">
       <p className="text-muted-foreground text-[10px]">{t("manualHint")}</p>
@@ -824,7 +836,14 @@ function ManualContactEditor({
       </div>
       <div className="space-y-1">
         {cols.map((col) => (
-          <ManualFieldRow key={col} col={col} contact={contact} applyContact={applyContact} t={t} />
+          <ManualFieldRow
+            key={col}
+            col={col}
+            displayLabel={labelFor(col)}
+            contact={contact}
+            applyContact={applyContact}
+            t={t}
+          />
         ))}
         <AddFieldRow contact={contact} applyContact={applyContact} t={t} />
       </div>
@@ -834,19 +853,21 @@ function ManualContactEditor({
 
 function ManualFieldRow({
   col,
+  displayLabel,
   contact,
   applyContact,
   t,
 }: {
   col: string
+  displayLabel: string
   contact: TestContact
   applyContact: (next: TestContact) => void
   t: ReturnType<typeof useTranslations>
 }) {
   return (
     <div className="flex items-center gap-1">
-      <span className="text-muted-foreground w-24 shrink-0 truncate text-[10px]" title={col}>
-        {col}
+      <span className="text-muted-foreground w-24 shrink-0 truncate text-[10px]" title={displayLabel}>
+        {displayLabel}
       </span>
       <Input
         defaultValue={String(contact.fields[col] ?? "")}
@@ -860,6 +881,18 @@ function ManualFieldRow({
         placeholder={t("fieldValue")}
         className="bg-muted h-7 px-2 text-[11px]"
       />
+      <button
+        type="button"
+        aria-label={`Remove ${displayLabel}`}
+        onClick={() => {
+          const fields = { ...contact.fields }
+          delete fields[col]
+          applyContact({ ...contact, fields })
+        }}
+        className="text-muted-foreground hover:text-red-500 px-1 text-[10px]"
+      >
+        <X className="h-3 w-3" />
+      </button>
     </div>
   )
 }
@@ -873,15 +906,36 @@ function AddFieldRow({
   applyContact: (next: TestContact) => void
   t: ReturnType<typeof useTranslations>
 }) {
+  const { customFields } = useResources()
   const [col, setCol] = useState("")
+  const availableCustom = customFields.filter((f) => !(f.id in contact.fields))
   return (
     <div className="flex items-center gap-1">
-      <Input
-        value={col}
-        onChange={(e) => setCol(e.target.value)}
-        placeholder={t("fieldName")}
-        className="bg-muted h-7 px-2 text-[11px]"
-      />
+      {availableCustom.length > 0 ? (
+        <select
+          value={col}
+          onChange={(e) => setCol(e.target.value)}
+          className="bg-muted h-7 flex-1 rounded-md border border-border px-2 text-[11px] text-foreground"
+        >
+          <option value="">Pick attribute…</option>
+          {availableCustom.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.field_name}
+            </option>
+          ))}
+          <option value="name">Name</option>
+          <option value="email">Email</option>
+          <option value="company">Company</option>
+          <option value="phone">Phone</option>
+        </select>
+      ) : (
+        <Input
+          value={col}
+          onChange={(e) => setCol(e.target.value)}
+          placeholder={t("fieldName")}
+          className="bg-muted h-7 px-2 text-[11px]"
+        />
+      )}
       <Button
         type="button"
         variant="outline"

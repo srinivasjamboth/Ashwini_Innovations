@@ -2,14 +2,22 @@
 
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react"
+import Link from "next/link"
 import { useTranslations } from "next-intl"
+import { AlertTriangle, ExternalLink, Loader2, Upload } from "lucide-react"
+import { toast } from "sonner"
 
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select"
 import type {
   AccountMember,
   CustomField,
@@ -18,30 +26,67 @@ import type {
   PublishedFlowOption,
   Tag as TagRecord,
 } from "@/types"
+import type { TemplateVarMapping } from "@/lib/automations/graph-types"
 import { createClient } from "@/lib/supabase/client"
 import { extractVariableIndices } from "@/lib/whatsapp/template-validators"
+import { uploadAccountMedia } from "@/lib/storage/upload-media"
+import {
+  fetchPublishedFlowsWithMeta,
+  getFormsLastSyncedAt,
+  shouldAutoSyncForms,
+  syncWhatsAppFlows,
+} from "@/lib/whatsapp/forms-client"
+import { validateAutomationMediaFile } from "@/components/automations/node-media-preview"
 
 // ------------------------------------------------------------
 // Account resources (tags, members, approved templates, custom
 // fields, pipelines, published WhatsApp Flows).
 //
-// Extracted from the vertical builder so the canvas shell, the
-// node config panel, and the trigger form all share one loader.
-// Loaded once at the builder root and shared via context so the
-// pickers offer existing resources by name instead of asking the
-// user to paste raw UUIDs. Every picker falls back to a raw input
-// when its list is empty (fresh account or an older deployment),
-// so an automation is always authorable.
+// Loaded once at the builder root and shared via context.
+// Templates & Forms are keyed by WABA id and NEVER swallow errors:
+// loading, disconnected, error+Retry, and stale-reference warnings
+// all surface cleanly.
 // ------------------------------------------------------------
+
+const TEMPLATES_CACHE_PREFIX = "wa_templates_approved_cache:"
+
+function clearTemplatesCache() {
+  if (typeof window === "undefined") return
+  try {
+    const keys: string[] = []
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i)
+      if (k && k.startsWith(TEMPLATES_CACHE_PREFIX)) keys.push(k)
+    }
+    for (const k of keys) window.localStorage.removeItem(k)
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export interface AutomationResources {
   tags: TagRecord[]
   members: AccountMember[]
   templates: MessageTemplate[]
+  templatesLoading: boolean
+  templatesError: string | null
+  templatesConnected: boolean
+  templatesWabaId: string | null
+  refreshTemplates: () => Promise<void>
   customFields: CustomField[]
   pipelines: PipelineOption[]
   stages: PipelineStageOption[]
   publishedFlows: PublishedFlowOption[]
+  formsLoading: boolean
+  formsSyncing: boolean
+  formsError: string | null
+  formsConnected: boolean
+  formsWabaId: string | null
+  formsLastSyncedAt: string | null
+  refreshForms: () => Promise<void>
+  syncForms: (force?: boolean) => Promise<void>
+  /** Variable names authored on Ask a Question nodes in the current flow. */
+  flowVariables: string[]
 }
 
 export interface PipelineOption {
@@ -56,42 +101,172 @@ export interface PipelineStageOption {
   position: number
 }
 
+const noopAsync = async () => {}
+
 const ResourcesContext = createContext<AutomationResources>({
   tags: [],
   members: [],
   templates: [],
+  templatesLoading: false,
+  templatesError: null,
+  templatesConnected: true,
+  templatesWabaId: null,
+  refreshTemplates: noopAsync,
   customFields: [],
   pipelines: [],
   stages: [],
   publishedFlows: [],
+  formsLoading: false,
+  formsSyncing: false,
+  formsError: null,
+  formsConnected: true,
+  formsWabaId: null,
+  formsLastSyncedAt: null,
+  refreshForms: noopAsync,
+  syncForms: noopAsync,
+  flowVariables: [],
 })
 
 export function useResources(): AutomationResources {
   return useContext(ResourcesContext)
 }
 
-export function ResourcesProvider({ children }: { children: ReactNode }) {
+export function ResourcesProvider({
+  children,
+  flowVariables = [],
+}: {
+  children: ReactNode
+  flowVariables?: string[]
+}) {
   const [tags, setTags] = useState<TagRecord[]>([])
   const [members, setMembers] = useState<AccountMember[]>([])
-  const [templates, setTemplates] = useState<MessageTemplate[]>([])
   const [customFields, setCustomFields] = useState<CustomField[]>([])
   const [pipelines, setPipelines] = useState<PipelineOption[]>([])
   const [stages, setStages] = useState<PipelineStageOption[]>([])
+
+  const [templates, setTemplates] = useState<MessageTemplate[]>([])
+  const [templatesLoading, setTemplatesLoading] = useState(true)
+  const [templatesError, setTemplatesError] = useState<string | null>(null)
+  const [templatesConnected, setTemplatesConnected] = useState(true)
+  const [templatesWabaId, setTemplatesWabaId] = useState<string | null>(null)
+  const prevTemplatesWabaRef = useRef<string | null>(null)
+
   const [publishedFlows, setPublishedFlows] = useState<PublishedFlowOption[]>([])
+  const [formsLoading, setFormsLoading] = useState(true)
+  const [formsSyncing, setFormsSyncing] = useState(false)
+  const [formsError, setFormsError] = useState<string | null>(null)
+  const [formsConnected, setFormsConnected] = useState(true)
+  const [formsWabaId, setFormsWabaId] = useState<string | null>(null)
+  const [formsLastSyncedAt, setFormsLastSyncedAt] = useState<string | null>(null)
+  const prevFormsWabaRef = useRef<string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const refreshTemplates = useCallback(async () => {
+    setTemplatesLoading(true)
+    setTemplatesError(null)
+    try {
+      const res = await fetch("/api/automations/templates", { cache: "no-store" })
+      const json = (await res.json().catch(() => ({}))) as {
+        templates?: MessageTemplate[]
+        waba_id?: string | null
+        connected?: boolean
+        error?: string
+      }
+      if (!res.ok) {
+        throw new Error(json.error || `Failed to load templates (${res.status})`)
+      }
+      if (!mountedRef.current) return
+      const nextWaba = json.waba_id ?? null
+      if (prevTemplatesWabaRef.current && prevTemplatesWabaRef.current !== nextWaba) {
+        clearTemplatesCache()
+        setTemplates([])
+      }
+      prevTemplatesWabaRef.current = nextWaba
+      const list = Array.isArray(json.templates) ? json.templates : []
+      setTemplatesWabaId(nextWaba)
+      setTemplatesConnected(json.connected ?? Boolean(nextWaba))
+      setTemplates(list)
+      if (nextWaba && typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(
+            `${TEMPLATES_CACHE_PREFIX}${nextWaba}`,
+            JSON.stringify(list),
+          )
+        } catch {
+          // Ignore storage errors
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setTemplatesError(
+        err instanceof Error ? err.message : "Could not load templates",
+      )
+    } finally {
+      if (mountedRef.current) setTemplatesLoading(false)
+    }
+  }, [])
+
+  const refreshForms = useCallback(async () => {
+    setFormsLoading(true)
+    setFormsError(null)
+    try {
+      const res = await fetchPublishedFlowsWithMeta()
+      if (!mountedRef.current) return
+      const nextWaba = res.waba_id ?? null
+      if (prevFormsWabaRef.current && prevFormsWabaRef.current !== nextWaba) {
+        setPublishedFlows([])
+      }
+      prevFormsWabaRef.current = nextWaba
+      setFormsWabaId(nextWaba)
+      setFormsConnected(res.connected)
+      setFormsLastSyncedAt(getFormsLastSyncedAt(nextWaba))
+      setPublishedFlows(res.flows)
+    } catch (err) {
+      if (!mountedRef.current) return
+      setFormsError(
+        err instanceof Error ? err.message : "Could not load forms",
+      )
+    } finally {
+      if (mountedRef.current) setFormsLoading(false)
+    }
+  }, [])
+
+  const syncForms = useCallback(
+    async (force = false) => {
+      if (!force && !shouldAutoSyncForms(formsWabaId)) return
+      setFormsSyncing(true)
+      setFormsError(null)
+      try {
+        const res = await syncWhatsAppFlows()
+        if (!mountedRef.current) return
+        if (res.waba_changed) {
+          setPublishedFlows([])
+        }
+        setFormsLastSyncedAt(res.synced_at)
+        await refreshForms()
+      } catch (err) {
+        if (!mountedRef.current) return
+        setFormsError(
+          err instanceof Error ? err.message : "Could not sync forms from Meta",
+        )
+      } finally {
+        if (mountedRef.current) setFormsSyncing(false)
+      }
+    },
+    [formsWabaId, refreshForms],
+  )
 
   useEffect(() => {
     let cancelled = false
     const supabase = createClient()
 
-    // Tags, custom fields and pipelines come straight from the DB — RLS
-    // scopes them to the caller's account.
-    //
-    // Templates do NOT: they load from /api/automations/templates below,
-    // through the server (RLS) client and account-scoped. A direct
-    // browser → Supabase query returns rows only when auth.uid() resolves
-    // to a confirmed session, so an account member whose email isn't
-    // confirmed saw an empty Template dropdown. The server route removes
-    // that dependency (same source-of-truth pattern as the Forms node).
     void (async () => {
       const [tagsRes, customFieldsRes, pipelinesRes, stagesRes] =
         await Promise.all([
@@ -110,9 +285,6 @@ export function ResourcesProvider({ children }: { children: ReactNode }) {
       setStages((stagesRes.data as PipelineStageOption[] | null) ?? [])
     })()
 
-    // Members go through the API so we inherit its email-visibility
-    // rules (agents/viewers don't see emails). Unreachable on older
-    // deployments → pickers fall back to a raw agent-id input.
     void (async () => {
       try {
         const res = await fetch("/api/account/members", { cache: "no-store" })
@@ -124,42 +296,39 @@ export function ResourcesProvider({ children }: { children: ReactNode }) {
       }
     })()
 
-    // Published WhatsApp Flows for the WhatsApp Form node dropdown.
-    // Same graceful degradation: no endpoint rows → raw id input.
-    void (async () => {
-      try {
-        const res = await fetch("/api/whatsapp-flows/published", { cache: "no-store" })
-        if (!res.ok) return
-        const json = (await res.json()) as { flows?: PublishedFlowOption[] }
-        if (!cancelled) setPublishedFlows(json.flows ?? [])
-      } catch {
-        // Endpoint absent — the form picker falls back to a raw input.
-      }
-    })()
-
-    // Approved templates for the Template node dropdown, through the
-    // server (RLS) route so it doesn't depend on a confirmed client
-    // session. Graceful: a missing/older endpoint leaves the list empty
-    // and the picker shows the "create one on Templates first" hint.
-    void (async () => {
-      try {
-        const res = await fetch("/api/automations/templates", { cache: "no-store" })
-        if (!res.ok) return
-        const json = (await res.json()) as { templates?: MessageTemplate[] }
-        if (!cancelled) setTemplates(json.templates ?? [])
-      } catch {
-        // Endpoint absent — the template picker stays empty.
-      }
-    })()
+    void refreshTemplates()
+    void refreshForms()
 
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [refreshTemplates, refreshForms])
 
   return (
     <ResourcesContext.Provider
-      value={{ tags, members, templates, customFields, pipelines, stages, publishedFlows }}
+      value={{
+        tags,
+        members,
+        templates,
+        templatesLoading,
+        templatesError,
+        templatesConnected,
+        templatesWabaId,
+        refreshTemplates,
+        customFields,
+        pipelines,
+        stages,
+        publishedFlows,
+        formsLoading,
+        formsSyncing,
+        formsError,
+        formsConnected,
+        formsWabaId,
+        formsLastSyncedAt,
+        refreshForms,
+        syncForms,
+        flowVariables,
+      }}
     >
       {children}
     </ResourcesContext.Provider>
@@ -169,10 +338,6 @@ export function ResourcesProvider({ children }: { children: ReactNode }) {
 export const SELECT_CLASS =
   "w-full rounded-md border border-border bg-muted px-2 py-1.5 text-sm text-foreground focus:border-primary focus:outline-none"
 
-// The text_button / list node config IS an InteractiveMessagePayload,
-// but node config is typed generically as Record<string, unknown>.
-// These two helpers hold the single unavoidable structural cast in one
-// place so a payload-shape change has one seam to update.
 export function asInteractiveCfg(cfg: Record<string, unknown>): InteractiveMessagePayload {
   return cfg as unknown as InteractiveMessagePayload
 }
@@ -195,13 +360,9 @@ export function FieldBlock({
   )
 }
 
-// Mirrors the `useTranslations("Automations.builder")` return type the
-// builder shell holds; pickers take the caller's translator so keypaths
-// stay relative to that namespace.
 type T = ReturnType<typeof useTranslations>
 
-/** Tag dropdown by name + color, storing the tag's id. Falls back to a
- *  raw id input when no tags exist yet. */
+/** Tag dropdown by name + color, storing the tag's id. */
 export function TagSelect({
   value,
   onChange,
@@ -241,8 +402,6 @@ export function TagSelect({
             {tg.name}
           </option>
         ))}
-        {/* Preserve a saved tag that's since been deleted so editing an
-            existing automation doesn't silently drop it. */}
         {value && !selected && (
           <option value={value}>{t("tags.unknown", { id: value })}</option>
         )}
@@ -251,11 +410,6 @@ export function TagSelect({
   )
 }
 
-/** Contact-field dropdown for "Save Attribute" / "Update Contact Field":
- *  built-in columns plus any account custom fields (stored as
- *  `custom:<id>`). A saved custom field that's since been deleted is
- *  preserved as a labelled option so editing an existing automation
- *  doesn't silently drop it. */
 export function ContactFieldSelect({
   value,
   onChange,
@@ -294,8 +448,6 @@ export function ContactFieldSelect({
   )
 }
 
-/** Agent dropdown by name, storing the member's user_id. Falls back to
- *  a raw id input when the member list is unavailable. */
 export function AgentSelect({
   value,
   onChange,
@@ -336,8 +488,6 @@ export function AgentSelect({
   )
 }
 
-/** Pipeline + stage picker for Create Deal. The automation stores ids because
- *  the engine writes directly to deals, but authors should choose by name. */
 export function DealPipelineFields({
   pipelineId,
   stageId,
@@ -434,10 +584,16 @@ export function DealPipelineFields({
   )
 }
 
-/** Template dropdown showing approved templates by name + language,
- *  storing both template_name and language. Falls back to manual name +
- *  language inputs when no approved templates are synced yet. Serves the
- *  palette `template` node and the legacy `send_template` node alike. */
+function headerTypeBadge(headerType?: string | null): string | null {
+  if (!headerType) return null
+  return headerType.toUpperCase()
+}
+
+/**
+ * Searchable portal dropdown showing APPROVED templates of the currently
+ * connected WABA only. Never clears a stale saved value; shows an explicit
+ * warning banner when the saved template is unavailable for the connected WABA.
+ */
 export function SendTemplateFields({
   templateName,
   language,
@@ -449,71 +605,110 @@ export function SendTemplateFields({
   onChange: (patch: { template_name: string; language: string }) => void
   t: T
 }) {
-  const { templates } = useResources()
+  const {
+    templates,
+    templatesLoading,
+    templatesError,
+    templatesConnected,
+    refreshTemplates,
+  } = useResources()
 
-  // Choices come only from the Templates page (approved, sendable
-  // templates) — no manual name/language entry. A saved template that
-  // has since been deleted still shows as a labelled option so editing
-  // an existing automation doesn't silently drop it.
-  // Encode name + language in the option value so two templates that
-  // share a name across languages stay distinct.
   const toValue = (name: string, lang: string) => `${name}::${lang}`
-  const current = templateName ? toValue(templateName, language) : ""
-  const hasMatch = templates.some(
-    (t) => toValue(t.name, t.language ?? "en_US") === current,
+  const current = templateName ? toValue(templateName, language || "en_US") : ""
+  const matched = templates.find(
+    (tm) => toValue(tm.name, tm.language ?? "en_US") === current,
   )
+  const isStale = Boolean(templateName) && !templatesLoading && !templatesError && !matched
+
+  const options: SearchableSelectOption[] = templates.map((tmpl) => {
+    const lang = tmpl.language ?? "en_US"
+    const isCarousel = tmpl.header_type === "carousel"
+    const badge = headerTypeBadge(tmpl.header_type)
+    return {
+      value: toValue(tmpl.name, lang),
+      label: `${tmpl.name} (${lang})`,
+      searchText: `${tmpl.name} ${tmpl.category} ${lang} ${tmpl.header_type ?? ""}`,
+      disabled: isCarousel,
+      render: (
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate font-medium text-foreground">{tmpl.name}</span>
+            <Badge variant="outline" className="h-4 px-1 text-[9px] uppercase">
+              {tmpl.category}
+            </Badge>
+            <span className="text-[10px] uppercase text-muted-foreground">{lang}</span>
+            {badge && (
+              <Badge variant="secondary" className="h-4 px-1 text-[9px]">
+                {badge}
+              </Badge>
+            )}
+          </div>
+          {isCarousel && (
+            <p className="text-[10px] text-amber-500">
+              Carousel templates can be sent from Broadcasts only.
+            </p>
+          )}
+        </div>
+      ),
+    }
+  })
 
   return (
     <FieldBlock label={t("templates.templateLabel")}>
-      <select
+      <SearchableSelect
         value={current}
-        onChange={(e) => {
-          const [name, lang] = e.target.value.split("::")
+        onChange={(nextVal) => {
+          const [name, lang] = nextVal.split("::")
           onChange({ template_name: name ?? "", language: lang ?? "" })
         }}
-        className={SELECT_CLASS}
-        disabled={templates.length === 0}
-      >
-        <option value="">{t("templates.select")}</option>
-        {templates.map((tmpl) => {
-          const lang = tmpl.language ?? "en_US"
-          // Carousel templates are Broadcasts-only in this version: show
-          // them disabled with a note instead of hiding them, so the
-          // picker stays honest about what exists.
-          const isCarousel = tmpl.header_type === "carousel"
-          return (
-            <option key={tmpl.id} value={toValue(tmpl.name, lang)} disabled={isCarousel}>
-              {tmpl.name} ({lang})
-              {isCarousel ? ` — ${t("templates.broadcastOnly")}` : ""}
-            </option>
-          )
-        })}
-        {current && !hasMatch && (
-          <option value={current}>
-            {t("templates.unknown", { name: templateName, lang: language || t("templates.unknownLang") })}
-          </option>
-        )}
-      </select>
-      {templates.length === 0 && (
-        <p className="mt-1 text-[11px] text-muted-foreground">{t("config.noTemplates")}</p>
+        options={options}
+        placeholder={t("templates.select")}
+        searchPlaceholder="Search approved templates…"
+        loading={templatesLoading}
+        loadingLabel="Fetching templates from your WhatsApp account..."
+        error={templatesError}
+        onRetry={() => void refreshTemplates()}
+        selectedLabel={
+          templateName
+            ? matched
+              ? `${matched.name} (${matched.language ?? "en_US"})`
+              : `${templateName} (${language || "en_US"})`
+            : undefined
+        }
+        emptyContent={
+          <div className="space-y-1.5">
+            <p>
+              {!templatesConnected
+                ? "Connect your WhatsApp Business account first."
+                : t("config.noTemplates")}
+            </p>
+            <Link
+              href="/templates"
+              className="inline-flex items-center gap-1 text-primary hover:underline"
+            >
+              Open Templates page
+              <ExternalLink className="h-3 w-3" />
+            </Link>
+          </div>
+        }
+      />
+
+      {isStale && (
+        <div className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-600 dark:text-amber-400">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            Template not available for the connected WhatsApp account
+          </span>
+        </div>
       )}
     </FieldBlock>
   )
 }
 
-/**
- * Which send-time slots a template needs filled:
- *   - `bodyVars`: the {{1}}, {{2}}, … indices in the body (Meta keeps
- *     these contiguous from 1, so the index is also the array position).
- *   - `headerVar`: a TEXT header carrying {{1}}.
- *   - `urlButtons`: URL buttons whose link has a {{1}} suffix.
- *
- * COPY_CODE buttons are intentionally omitted — buildSendComponents falls
- * back to the template's stored example, so they need no authoring.
- */
 export interface TemplateSlots {
   bodyVars: number[]
   headerVar: boolean
+  headerMediaKind: "image" | "video" | "document" | null
   urlButtons: { index: number; text: string }[]
 }
 
@@ -523,35 +718,151 @@ export function collectTemplateSlots(tmpl: MessageTemplate): TemplateSlots {
     tmpl.header_type === "text" &&
     !!tmpl.header_content &&
     extractVariableIndices(tmpl.header_content).length > 0
+  const headerMediaKind =
+    tmpl.header_type === "image" ||
+    tmpl.header_type === "video" ||
+    tmpl.header_type === "document"
+      ? tmpl.header_type
+      : null
   const urlButtons: { index: number; text: string }[] = []
   ;(tmpl.buttons ?? []).forEach((b, i) => {
     if (b.type === "URL" && extractVariableIndices(b.url ?? "").length > 0) {
       urlButtons.push({ index: i, text: b.text })
     }
   })
-  return { bodyVars, headerVar, urlButtons }
+  return { bodyVars, headerVar, headerMediaKind, urlButtons }
 }
 
-/** Substitute entered body values into the {{N}} tokens for a live
- *  preview; unfilled tokens stay visible as {{N}}. */
-function previewBody(bodyText: string, body: string[]): string {
+function previewBody(
+  bodyText: string,
+  mappings: Record<string, TemplateVarMapping>,
+  legacyBody: string[],
+): string {
   return bodyText.replace(/\{\{(\d+)\}\}/g, (_, raw) => {
-    const value = body[Number(raw) - 1]
-    return value && value.trim().length > 0 ? value : `{{${raw}}}`
+    const idx = Number(raw)
+    const m = mappings[String(idx)]
+    if (m) {
+      if (m.type === "static" && m.value.trim()) return m.value
+      if (m.type === "field") return m.fallback ? `[contact.${m.value} | ${m.fallback}]` : `[contact.${m.value}]`
+      if (m.type === "custom_field") return `[attr:${m.value.slice(0, 6)}]`
+      if (m.type === "variable") return `{{vars.${m.value}}}`
+    }
+    const legacy = legacyBody[idx - 1]
+    return legacy && legacy.trim().length > 0 ? legacy : `{{${raw}}}`
   })
 }
 
-/**
- * Per-variable inputs for the selected template, mirroring the inbox
- * send picker's slots. Values may embed `{{ vars.x }}` / `{{ message.text }}`
- * so a slot can be static OR pulled per-contact from an earlier Ask-a-Question
- * answer / contact field — the engine interpolates each value before send.
- *
- * Stores into the node config as `body: string[]` (position = {{N}}),
- * `headerText`, and `buttonParams` (keyed by button index), which the
- * engine forwards to Meta's structured `components` (header + body +
- * buttons), not just body-only.
- */
+function VarMappingRow({
+  label,
+  mapping,
+  fallbackValue,
+  onChange,
+  customFields,
+  flowVariables,
+}: {
+  label: string
+  mapping: TemplateVarMapping
+  fallbackValue: string
+  onChange: (next: TemplateVarMapping) => void
+  customFields: CustomField[]
+  flowVariables: string[]
+}) {
+  return (
+    <div className="space-y-1.5 rounded-md border border-border bg-background/50 p-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-foreground">{label}</span>
+        <select
+          value={mapping.type}
+          onChange={(e) => {
+            const type = e.target.value as TemplateVarMapping["type"]
+            onChange({
+              type,
+              value: type === "field" ? "name" : type === "static" ? fallbackValue : "",
+              fallback: type === "static" ? undefined : mapping.fallback ?? "",
+            })
+          }}
+          className="rounded border border-border bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+        >
+          <option value="static">Fixed text</option>
+          <option value="field">Contact field</option>
+          <option value="custom_field">Contact attribute</option>
+          <option value="variable">Captured reply</option>
+        </select>
+      </div>
+
+      {mapping.type === "static" && (
+        <Input
+          value={mapping.value}
+          onChange={(e) => onChange({ ...mapping, value: e.target.value })}
+          placeholder="Fixed text or {{ vars.name }}"
+          className="h-8 bg-muted text-xs text-foreground"
+        />
+      )}
+
+      {mapping.type === "field" && (
+        <select
+          value={mapping.value || "name"}
+          onChange={(e) => onChange({ ...mapping, value: e.target.value })}
+          className="w-full rounded border border-border bg-muted px-2 py-1 text-xs text-foreground"
+        >
+          <option value="name">Name</option>
+          <option value="phone">Phone</option>
+          <option value="email">Email</option>
+          <option value="company">Company</option>
+        </select>
+      )}
+
+      {mapping.type === "custom_field" && (
+        <select
+          value={mapping.value}
+          onChange={(e) => onChange({ ...mapping, value: e.target.value })}
+          className="w-full rounded border border-border bg-muted px-2 py-1 text-xs text-foreground"
+        >
+          <option value="">Select attribute…</option>
+          {customFields.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.field_name}
+            </option>
+          ))}
+        </select>
+      )}
+
+      {mapping.type === "variable" && (
+        flowVariables.length > 0 ? (
+          <select
+            value={mapping.value}
+            onChange={(e) => onChange({ ...mapping, value: e.target.value })}
+            className="w-full rounded border border-border bg-muted px-2 py-1 text-xs text-foreground"
+          >
+            <option value="">Select captured reply…</option>
+            {flowVariables.map((v) => (
+              <option key={v} value={v}>
+                {`{{ vars.${v} }}`}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <Input
+            value={mapping.value}
+            onChange={(e) => onChange({ ...mapping, value: e.target.value.replace(/[^a-zA-Z0-9_]/g, "") })}
+            placeholder="Variable name from Ask a Question"
+            className="h-8 bg-muted font-mono text-xs text-foreground"
+          />
+        )
+      )}
+
+      {mapping.type !== "static" && (
+        <Input
+          value={mapping.fallback ?? ""}
+          onChange={(e) => onChange({ ...mapping, fallback: e.target.value })}
+          placeholder="Fallback value (optional — skips send if empty)"
+          className="h-7 bg-muted text-[11px] text-foreground"
+        />
+      )}
+    </div>
+  )
+}
+
 export function TemplateVariablesFields({
   templateName,
   language,
@@ -565,88 +876,171 @@ export function TemplateVariablesFields({
   set: (patch: Record<string, unknown>) => void
   t: T
 }) {
-  const { templates } = useResources()
+  const { templates, customFields, flowVariables } = useResources()
+  const headerInputRef = useRef<HTMLInputElement>(null)
+  const [uploadingHeader, setUploadingHeader] = useState(false)
+
   const row = templates.find(
     (tm) =>
       tm.name === templateName &&
       (tm.language ?? "en_US") === (language || tm.language || "en_US"),
   )
-  // No selected template, or the row isn't in the loaded list (deleted /
-  // legacy id) — nothing to derive slots from.
   if (!templateName || !row) return null
 
   const slots = collectTemplateSlots(row)
-  const nothingToFill =
-    slots.bodyVars.length === 0 && !slots.headerVar && slots.urlButtons.length === 0
-  if (nothingToFill) {
-    return (
-      <p className="text-[11px] text-muted-foreground">{t("config.noTemplateVars")}</p>
-    )
+  const legacyBody = Array.isArray(cfg.body) ? (cfg.body as string[]) : []
+  const varMappings =
+    cfg.varMappings && typeof cfg.varMappings === "object"
+      ? (cfg.varMappings as Record<string, TemplateVarMapping>)
+      : {}
+  const headerMediaUrl = typeof cfg.headerMediaUrl === "string" ? cfg.headerMediaUrl : ""
+
+  const updateMapping = (key: string, next: TemplateVarMapping) => {
+    const updatedMappings = { ...varMappings, [key]: next }
+    const patch: Record<string, unknown> = { varMappings: updatedMappings }
+    // Keep legacy body/headerText/buttonParams in sync for static values
+    if (/^\d+$/.test(key) && next.type === "static") {
+      const nextBody = [...legacyBody]
+      nextBody[Number(key) - 1] = next.value
+      patch.body = nextBody
+    }
+    set(patch)
   }
 
-  const body = Array.isArray(cfg.body) ? (cfg.body as string[]) : []
-  const headerText = (cfg.headerText as string) ?? ""
-  const buttonParams =
-    cfg.buttonParams && typeof cfg.buttonParams === "object"
-      ? (cfg.buttonParams as Record<string, string>)
-      : {}
+  const getMapping = (key: string, legacyVal: string): TemplateVarMapping =>
+    varMappings[key] ?? { type: "static", value: legacyVal }
 
-  const setBodyAt = (i: number, v: string) => {
-    const next = [...body]
-    while (next.length <= i) next.push("")
-    next[i] = v
-    set({ body: next })
+  const handleHeaderUpload = async (file: File | undefined) => {
+    if (!file || !slots.headerMediaKind) return
+    const err = validateAutomationMediaFile(slots.headerMediaKind, file)
+    if (err) {
+      toast.error(err)
+      return
+    }
+    setUploadingHeader(true)
+    try {
+      const { publicUrl } = await uploadAccountMedia("chat-media", file)
+      set({ headerMediaUrl: publicUrl })
+      toast.success("Header media uploaded")
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Upload failed")
+    } finally {
+      setUploadingHeader(false)
+      if (headerInputRef.current) headerInputRef.current.value = ""
+    }
   }
 
   return (
     <div className="space-y-3">
-      {slots.headerVar && (
-        <FieldBlock label={`Header {{1}}`}>
-          <Input
-            value={headerText}
-            onChange={(e) => set({ headerText: e.target.value })}
-            placeholder={t.raw("config.varValuePlaceholder")}
-            className="bg-muted text-foreground"
-          />
+      {/* Compact bubble preview */}
+      <div className="rounded-lg border border-border bg-background/60 p-3 space-y-1.5">
+        <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-500">
+          {t("config.previewLabel")} · {row.name}
+        </p>
+        {slots.headerMediaKind && (
+          <p className="text-[10px] text-muted-foreground">
+            Header: {slots.headerMediaKind.toUpperCase()}
+            {headerMediaUrl || row.header_media_url ? " attached" : " (uses template default)"}
+          </p>
+        )}
+        <p className="whitespace-pre-wrap text-xs text-foreground">
+          {previewBody(row.body_text, varMappings, legacyBody)}
+        </p>
+        {row.footer_text && (
+          <p className="text-[10px] text-muted-foreground">{row.footer_text}</p>
+        )}
+        {(row.buttons ?? []).length > 0 && (
+          <div className="flex flex-wrap gap-1 pt-1">
+            {(row.buttons ?? []).map((b, i) => (
+              <span key={i} className="rounded border border-border bg-muted/60 px-2 py-0.5 text-[10px]">
+                {b.text}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Media header override */}
+      {slots.headerMediaKind && (
+        <FieldBlock label={`Header ${slots.headerMediaKind} URL`}>
+          <div className="flex items-center gap-1.5">
+            <Input
+              value={headerMediaUrl}
+              onChange={(e) => set({ headerMediaUrl: e.target.value })}
+              placeholder={row.header_media_url || "https://…"}
+              className="h-8 bg-muted text-xs text-foreground"
+            />
+            <input
+              ref={headerInputRef}
+              type="file"
+              accept={
+                slots.headerMediaKind === "image"
+                  ? "image/png,image/jpeg,image/webp"
+                  : slots.headerMediaKind === "video"
+                    ? "video/mp4,video/3gpp"
+                    : ".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
+              }
+              className="hidden"
+              onChange={(e) => void handleHeaderUpload(e.target.files?.[0])}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={uploadingHeader}
+              onClick={() => headerInputRef.current?.click()}
+              className="h-8 shrink-0 gap-1 px-2 text-xs"
+            >
+              {uploadingHeader ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+            </Button>
+          </div>
         </FieldBlock>
+      )}
+
+      {slots.headerVar && (
+        <VarMappingRow
+          label="Header {{1}}"
+          mapping={getMapping("header", (cfg.headerText as string) ?? "")}
+          fallbackValue={(cfg.headerText as string) ?? ""}
+          onChange={(next) => updateMapping("header", next)}
+          customFields={customFields}
+          flowVariables={flowVariables}
+        />
       )}
 
       {slots.bodyVars.map((v, i) => (
-        <FieldBlock key={v} label={`Body {{${v}}}`}>
-          <Input
-            value={body[i] ?? ""}
-            onChange={(e) => setBodyAt(i, e.target.value)}
-            placeholder={t.raw("config.varValuePlaceholder")}
-            className="bg-muted text-foreground"
-          />
-        </FieldBlock>
+        <VarMappingRow
+          key={v}
+          label={`Body {{${v}}}`}
+          mapping={getMapping(String(v), legacyBody[i] ?? "")}
+          fallbackValue={legacyBody[i] ?? ""}
+          onChange={(next) => updateMapping(String(v), next)}
+          customFields={customFields}
+          flowVariables={flowVariables}
+        />
       ))}
 
-      {slots.urlButtons.map((btn) => (
-        <FieldBlock key={btn.index} label={`URL button "${btn.text}" — {{1}}`}>
-          <Input
-            value={buttonParams[String(btn.index)] ?? ""}
-            onChange={(e) =>
-              set({ buttonParams: { ...buttonParams, [String(btn.index)]: e.target.value } })
-            }
-            placeholder={t.raw("config.varValuePlaceholder")}
-            className="bg-muted text-foreground"
+      {slots.urlButtons.map((btn) => {
+        const bp =
+          cfg.buttonParams && typeof cfg.buttonParams === "object"
+            ? (cfg.buttonParams as Record<string, string>)
+            : {}
+        return (
+          <VarMappingRow
+            key={btn.index}
+            label={`URL button "${btn.text}" — {{1}}`}
+            mapping={getMapping(`button.${btn.index}`, bp[String(btn.index)] ?? "")}
+            fallbackValue={bp[String(btn.index)] ?? ""}
+            onChange={(next) => updateMapping(`button.${btn.index}`, next)}
+            customFields={customFields}
+            flowVariables={flowVariables}
           />
-        </FieldBlock>
-      ))}
+        )
+      })}
 
-      {slots.bodyVars.length > 0 && (
-        <div className="rounded-md border border-border bg-background/50 p-2">
-          <p className="mb-1 text-[10px] uppercase tracking-wide text-muted-foreground">
-            {t("config.previewLabel")}
-          </p>
-          <p className="whitespace-pre-wrap text-xs text-foreground">
-            {previewBody(row.body_text, body)}
-          </p>
-        </div>
+      {slots.bodyVars.length === 0 && !slots.headerVar && slots.urlButtons.length === 0 && (
+        <p className="text-[11px] text-muted-foreground">{t("config.noTemplateVars")}</p>
       )}
-
-      <p className="text-[11px] text-muted-foreground">{t.raw("config.templateVarsHint")}</p>
     </div>
   )
 }

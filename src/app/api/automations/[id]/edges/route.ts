@@ -74,8 +74,8 @@ export async function POST(
   if (typeof source_node_id !== 'string' || typeof target_node_id !== 'string') {
     return NextResponse.json({ error: 'source_node_id and target_node_id are required' }, { status: 400 })
   }
-  if (handle !== null && handle !== 'yes' && handle !== 'no') {
-    return NextResponse.json({ error: 'source_handle must be "yes", "no", or null' }, { status: 400 })
+  if (handle !== null && handle !== 'yes' && handle !== 'no' && handle !== 'next') {
+    return NextResponse.json({ error: 'source_handle must be "yes", "no", "next", or null' }, { status: 400 })
   }
 
   const admin = supabaseAdmin()
@@ -104,7 +104,7 @@ export async function POST(
     return NextResponse.json({ error: 'the starting step cannot have an incoming connection' }, { status: 400 })
   }
   if (source.type === 'condition' && handle === null) {
-    return NextResponse.json({ error: 'condition connections must be marked Yes or No' }, { status: 400 })
+    return NextResponse.json({ error: 'condition connections must be marked When True, When False, or Next Step' }, { status: 400 })
   }
   if (source.type !== 'condition' && handle !== null) {
     return NextResponse.json({ error: `only condition nodes can use "${handle}" output handles` }, { status: 400 })

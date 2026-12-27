@@ -18,6 +18,7 @@ import {
   createFlow,
   deleteFlow,
   getFlowFields,
+  listWabaFlows,
   type FlowCategory,
 } from '@/lib/whatsapp/meta-api';
 import {
@@ -60,7 +61,7 @@ export class MetaRejectedFlowError extends Error {
 }
 
 const FLOW_SELECT =
-  'id, account_id, created_by, meta_flow_id, name, status, screens_count, error_message, created_at, updated_at';
+  'id, account_id, waba_id, created_by, meta_flow_id, name, status, screens_count, error_message, removed_at, created_at, updated_at';
 
 /**
  * Load the account's WABA id + plaintext token.
@@ -137,18 +138,24 @@ export async function resolvePlaygroundLink(
 }
 
 /**
- * Collapse Meta's status vocabulary into our column.
- *
- * Only PUBLISHED is selectable by a template's Form button, so anything
- * else — DRAFT, DEPRECATED, BLOCKED, THROTTLED, or a status newer than
- * this code — maps to 'draft'. Defaulting to 'draft' on an unknown value
- * is the safe direction: it hides a Flow from the dropdown rather than
- * offering one that Meta will refuse to send.
+ * Map Meta's flow status vocabulary into our column without losing the
+ * distinction between draft, published, deprecated, blocked, and throttled.
+ * Only `published` is selectable in template Form buttons and Flow nodes.
  */
 export function mapMetaStatus(raw: unknown): WhatsAppFlowStatus {
-  return typeof raw === 'string' && raw.toUpperCase() === 'PUBLISHED'
-    ? 'published'
-    : 'draft';
+  const upper = typeof raw === 'string' ? raw.toUpperCase() : '';
+  switch (upper) {
+    case 'PUBLISHED':
+      return 'published';
+    case 'DEPRECATED':
+      return 'deprecated';
+    case 'BLOCKED':
+      return 'blocked';
+    case 'THROTTLED':
+      return 'throttled';
+    default:
+      return 'draft';
+  }
 }
 
 export interface CreateWhatsAppFlowArgs {
@@ -216,7 +223,7 @@ export async function createWhatsAppFlow(
   // No id at all → nothing exists on Meta's side and nothing to remember.
   if (!meta.metaFlowId) {
     const message = rejectionMessage ?? 'Meta did not return a Flow id for this create.';
-    const row = await persistFlowRow(supabase, accountId, userId, {
+    const row = await persistFlowRow(supabase, accountId, userId, wabaId, {
       name: trimmedName,
       metaFlowId: null,
       flowJson: normalisedJson,
@@ -241,7 +248,7 @@ export async function createWhatsAppFlow(
   if (rejectionMessage) status = 'error';
   const publishedClean = status === 'published' && !rejectionMessage;
 
-  const row = await persistFlowRow(supabase, accountId, userId, {
+  const row = await persistFlowRow(supabase, accountId, userId, wabaId, {
     name: trimmedName,
     metaFlowId: meta.metaFlowId,
     flowJson: normalisedJson,
@@ -264,6 +271,7 @@ async function persistFlowRow(
   supabase: SupabaseClient,
   accountId: string,
   userId: string,
+  wabaId: string,
   values: {
     name: string;
     metaFlowId: string | null;
@@ -281,6 +289,8 @@ async function persistFlowRow(
     .from('whatsapp_flows')
     .insert({
       account_id: accountId,
+      waba_id: wabaId,
+      removed_at: null,
       created_by: userId,
       meta_flow_id: values.metaFlowId,
       name: values.name,
@@ -298,6 +308,172 @@ async function persistFlowRow(
     );
   }
   return data as WhatsAppFlow;
+}
+
+export interface SyncWhatsAppFlowsResult {
+  success: boolean;
+  total: number;
+  inserted: number;
+  updated: number;
+  adopted: number;
+  legacy: number;
+  removed: number;
+  waba_id: string;
+  waba_changed: boolean;
+  synced_at: string;
+  truncated: boolean;
+  errors: { meta_flow_id: string; name: string; message: string }[];
+}
+
+/**
+ * Sync ALL WhatsApp Flows for the account's currently connected WABA from
+ * Meta's Graph API:
+ *   - Follows paging cursors to the end.
+ *   - Upserts by (waba_id, meta_flow_id) via explicit match so legacy
+ *     (`waba_id IS NULL`) rows whose `meta_flow_id` matches are adopted.
+ *   - Imports flows created directly on Meta (flow_json left NULL).
+ *   - Only after a complete, error-free listing, soft-marks local rows
+ *     for this WABA that Meta no longer returns with `removed_at`.
+ *   - Never deletes any row. Legacy rows without a match stay hidden.
+ */
+export async function syncWhatsAppFlows(args: {
+  supabase: SupabaseClient;
+  accountId: string;
+  userId: string;
+}): Promise<SyncWhatsAppFlowsResult> {
+  const { supabase, accountId, userId } = args;
+  const { wabaId, accessToken } = await loadAccountWaba(supabase, accountId);
+
+  const { flows: metaFlows, truncated } = await listWabaFlows({
+    wabaId,
+    accessToken,
+  });
+
+  const { data: allLocalRows, error: localErr } = await supabase
+    .from('whatsapp_flows')
+    .select('id, waba_id, meta_flow_id, name, status, removed_at, created_at')
+    .eq('account_id', accountId);
+
+  if (localErr) {
+    throw new Error(localErr.message);
+  }
+
+  const localRows = (allLocalRows ?? []) as Array<{
+    id: string;
+    waba_id: string | null;
+    meta_flow_id: string | null;
+    name: string;
+    status: WhatsAppFlowStatus;
+    removed_at: string | null;
+    created_at: string | null;
+  }>;
+
+  const wabaChanged = localRows.some(
+    (r) => r.waba_id !== null && r.waba_id !== wabaId && r.removed_at === null,
+  );
+
+  let inserted = 0;
+  let updated = 0;
+  let adopted = 0;
+  const syncedMetaIds = new Set<string>();
+  const matchedLocalIds = new Set<string>();
+  const errors: { meta_flow_id: string; name: string; message: string }[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const mf of metaFlows) {
+    syncedMetaIds.add(mf.id);
+    const status = mapMetaStatus(mf.status);
+
+    // 1. Current WABA + meta_flow_id
+    // 2. Legacy (waba_id IS NULL) + meta_flow_id (one-time adoption)
+    const existing =
+      localRows.find((r) => r.waba_id === wabaId && r.meta_flow_id === mf.id) ??
+      localRows.find((r) => r.waba_id === null && r.meta_flow_id === mf.id) ??
+      null;
+
+    if (existing) {
+      matchedLocalIds.add(existing.id);
+      const wasAdopted = existing.waba_id === null || existing.removed_at !== null;
+      const { error: updErr } = await supabase
+        .from('whatsapp_flows')
+        .update({
+          waba_id: wabaId,
+          removed_at: null,
+          name: mf.name,
+          status,
+          updated_at: nowIso,
+        })
+        .eq('id', existing.id)
+        .eq('account_id', accountId);
+      if (updErr) {
+        errors.push({ meta_flow_id: mf.id, name: mf.name, message: updErr.message });
+      } else {
+        if (wasAdopted) adopted++;
+        updated++;
+      }
+    } else {
+      const { error: insErr } = await supabase
+        .from('whatsapp_flows')
+        .insert({
+          account_id: accountId,
+          waba_id: wabaId,
+          removed_at: null,
+          created_by: userId,
+          meta_flow_id: mf.id,
+          name: mf.name,
+          status,
+          flow_json: null,
+          screens_count: 0,
+          error_message: null,
+        });
+      if (insErr) {
+        errors.push({ meta_flow_id: mf.id, name: mf.name, message: insErr.message });
+      } else {
+        inserted++;
+      }
+    }
+  }
+
+  let removed = 0;
+  if (!truncated && errors.length === 0) {
+    const toRemoveIds = localRows
+      .filter(
+        (r) =>
+          r.waba_id === wabaId &&
+          r.removed_at === null &&
+          r.meta_flow_id !== null &&
+          !syncedMetaIds.has(r.meta_flow_id),
+      )
+      .map((r) => r.id);
+
+    if (toRemoveIds.length > 0) {
+      const { error: remErr } = await supabase
+        .from('whatsapp_flows')
+        .update({ removed_at: nowIso })
+        .in('id', toRemoveIds)
+        .eq('account_id', accountId);
+      if (!remErr) removed = toRemoveIds.length;
+    }
+  }
+
+  const legacy = localRows.filter(
+    (r) => r.waba_id === null && !matchedLocalIds.has(r.id),
+  ).length;
+
+  return {
+    success: errors.length === 0,
+    total: metaFlows.length,
+    inserted,
+    updated,
+    adopted,
+    legacy,
+    removed,
+    waba_id: wabaId,
+    waba_changed: wabaChanged,
+    synced_at: nowIso,
+    truncated,
+    errors,
+  };
 }
 
 /**
@@ -319,11 +495,16 @@ export async function deleteWhatsAppFlow(
   accountId: string,
   flowId: string,
 ): Promise<void> {
+  const wabaId = await readAccountWabaId(supabase, accountId);
+  if (!wabaId) throw new Error('Form not found.');
+
   const { data: existing, error: readError } = await supabase
     .from('whatsapp_flows')
     .select('id, meta_flow_id, status')
     .eq('id', flowId)
     .eq('account_id', accountId)
+    .eq('waba_id', wabaId)
+    .is('removed_at', null)
     .maybeSingle();
 
   if (readError) throw new Error(readError.message);

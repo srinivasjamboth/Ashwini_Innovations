@@ -5,6 +5,11 @@ import {
   type AutomationNodeRow,
   type AutomationNodeType,
 } from './graph-types'
+import {
+  evaluateMultiCondition,
+  isMultiConditionConfig,
+  type ConditionBranch,
+} from './condition'
 
 // ------------------------------------------------------------
 // Test-mode graph walker — a 100% CLIENT-SIDE dry run.
@@ -60,7 +65,7 @@ export function emptyContext(): TestContext {
 export function resolveNext(
   edges: AutomationEdgeRow[],
   nodeId: string,
-  handle: 'yes' | 'no' | null = null,
+  handle: ConditionBranch | null = null,
 ): string | null {
   const candidates = edges.filter(
     (e) => e.source_node_id === nodeId && (e.source_handle ?? null) === handle,
@@ -207,8 +212,17 @@ export type BotBubble =
   | { type: 'text'; text: string; header?: string; footer?: string }
   | { type: 'buttons'; text: string; header?: string; footer?: string; buttons: { id: string; title: string }[] }
   | { type: 'list'; text: string; buttonLabel?: string; sections: { title?: string; rows: { id: string; title: string; description?: string }[] }[] }
-  | { type: 'media'; kind: 'image' | 'video' | 'document'; url: string; caption?: string; filename?: string }
-  | { type: 'audio'; url: string }
+  | {
+      type: 'media'
+      kind: 'image' | 'video' | 'document'
+      url: string
+      caption?: string
+      filename?: string
+      size?: number
+      mime?: string
+      poster_url?: string
+    }
+  | { type: 'audio'; url: string; filename?: string; size?: number; mime?: string }
   | { type: 'template'; name: string; language: string; body: string; buttons: string[] }
   | { type: 'form'; flowName: string; flowId: string }
   | { type: 'question'; text: string; variable: string }
@@ -229,8 +243,8 @@ export interface NodeProcessing {
   system: { tone: 'dryrun' | 'condition' | 'warn' | 'info'; text: string }[]
   /** Pause kind + the node id to resume from after input. */
   awaits: AwaitKind | null
-  /** For interactive bubbles, the option list to render as tappable. */
-  nextHandle: 'yes' | 'no' | null
+  /** For condition nodes, which output handle was taken ('yes' | 'no' | 'next'). */
+  nextHandle: ConditionBranch | null
 }
 
 function cfgStr(cfg: Record<string, unknown>, key: string): string {
@@ -314,6 +328,9 @@ export function describeNode(
           url,
           caption: cfgStr(cfg, 'caption') ? interpolateVars(cfgStr(cfg, 'caption'), ctx) : undefined,
           filename: cfgStr(cfg, 'filename') || undefined,
+          size: typeof cfg.size === 'number' ? cfg.size : undefined,
+          mime: cfgStr(cfg, 'mime') || undefined,
+          poster_url: cfgStr(cfg, 'poster_url') || undefined,
         },
         system: url ? [] : [sys('Media node has no file uploaded', 'warn')],
         awaits: null,
@@ -324,7 +341,13 @@ export function describeNode(
     case 'audio': {
       const url = cfgStr(cfg, 'url')
       return {
-        bubble: { type: 'audio', url },
+        bubble: {
+          type: 'audio',
+          url,
+          filename: cfgStr(cfg, 'filename') || undefined,
+          size: typeof cfg.size === 'number' ? cfg.size : undefined,
+          mime: cfgStr(cfg, 'mime') || undefined,
+        },
         system: url ? [] : [sys('Audio node has no file uploaded', 'warn')],
         awaits: null,
         nextHandle: null,
@@ -410,20 +433,13 @@ export function describeNode(
       }
     }
 
-    case 'payment': {
-      const amount = Number(cfgStr(cfg, 'amount') || 0)
+    case 'payment':
       return {
         bubble: null,
-        system: [
-          sys(
-            `Would request a payment of ${amount} ${cfgStr(cfg, 'currency') || 'INR'}` +
-              (cfgStr(cfg, 'description') ? ` — ${cfgStr(cfg, 'description')}` : ''),
-          ),
-        ],
+        system: [sys('Skipped removed node type "Payment" — remove this node before publishing', 'warn')],
         awaits: null,
         nextHandle: null,
       }
-    }
 
     case 'save_attribute':
     case 'update_contact_field': {
@@ -459,31 +475,21 @@ export function describeNode(
       }
     }
 
-    case 'google_sheet': {
-      const sheet = cfgStr(cfg, 'spreadsheet')
-      const rows = Array.isArray(cfg.mapping)
-        ? (cfg.mapping as { column?: string; value?: string }[])
-            .map((m) => `${m.column ?? ''}=${interpolateVars(m.value ?? '', ctx)}`)
-            .filter((s) => s !== '=')
-            .join(', ')
-        : ''
+    case 'google_sheet':
       return {
         bubble: null,
-        system: [sys(`Would write to Google Sheet: ${sheet || '(spreadsheet)'}${rows ? ` (${rows})` : ''}`)],
+        system: [sys('Skipped removed node type "Google Sheet" — remove this node before publishing', 'warn')],
         awaits: null,
         nextHandle: null,
       }
-    }
 
-    case 'meta_capi': {
-      const event = cfgStr(cfg, 'event_type')
+    case 'meta_capi':
       return {
         bubble: null,
-        system: [sys(`Would send Meta Conversion API event: ${event || '(event)'}`)],
+        system: [sys('Skipped removed node type "Meta Conversion API" — remove this node before publishing', 'warn')],
         awaits: null,
         nextHandle: null,
       }
-    }
 
     case 'webhook':
     case 'send_webhook': {
@@ -513,6 +519,31 @@ export function describeNode(
     }
 
     case 'condition': {
+      if (isMultiConditionConfig(cfg)) {
+        const { branch, reason } = evaluateMultiCondition(cfg, (attrId) => {
+          const fields = ctx.contact.fields
+          if (Object.prototype.hasOwnProperty.call(fields, attrId)) {
+            return fields[attrId]
+          }
+          const stripped = attrId.startsWith('custom:') ? attrId.slice('custom:'.length) : attrId
+          if (Object.prototype.hasOwnProperty.call(fields, stripped)) {
+            return fields[stripped]
+          }
+          const prefixed = `custom:${stripped}`
+          if (Object.prototype.hasOwnProperty.call(fields, prefixed)) {
+            return fields[prefixed]
+          }
+          return undefined
+        })
+        const label =
+          branch === 'yes' ? 'When True' : branch === 'no' ? 'When False' : 'Next Step'
+        return {
+          bubble: null,
+          system: [sys(`Condition → ${label}: ${reason}`, 'condition')],
+          awaits: null,
+          nextHandle: branch,
+        }
+      }
       const { result, reason } = evaluateCondition(
         {
           subject: cfgStr(cfg, 'subject'),
@@ -525,7 +556,7 @@ export function describeNode(
         bubble: null,
         system: [
           sys(
-            `Condition → ${result ? 'Yes' : 'No'}: ${reason}`,
+            `Condition → ${result ? 'When True' : 'When False'}: ${reason}`,
             'condition',
           ),
         ],

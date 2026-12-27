@@ -1,6 +1,7 @@
 import type { BuilderStepInput } from './steps-tree'
 import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
 import { validateLegacyStepConfig, type IssueSeverity } from './validate'
+import { isMultiConditionConfig, validateMultiConditionConfig } from './condition'
 import {
   isAutomationNodeType,
   type AutomationEdgeRow,
@@ -63,7 +64,7 @@ export function compileGraphToSteps(
     return arr
   }
 
-  function chainBucket(nodeId: string, handle: 'yes' | 'no'): BuilderStepInput[] {
+  function chainBucket(nodeId: string, handle: 'yes' | 'no' | 'next'): BuilderStepInput[] {
     const arr: BuilderStepInput[] = []
     for (const e of out.get(nodeId) ?? []) {
       if (e.source_handle === handle) appendTarget(e.target_node_id, arr)
@@ -85,6 +86,7 @@ export function compileGraphToSteps(
         branches: {
           yes: chainBucket(t.id, 'yes'),
           no: chainBucket(t.id, 'no'),
+          next: chainBucket(t.id, 'next'),
         },
       })
       return
@@ -117,10 +119,22 @@ function toStep(node: AutomationNodeRow): BuilderStepInput {
           link: c.url,
           ...(typeof c.caption === 'string' && c.caption ? { caption: c.caption } : {}),
           ...(typeof c.filename === 'string' && c.filename ? { filename: c.filename } : {}),
+          ...(typeof c.size === 'number' ? { size: c.size } : {}),
+          ...(typeof c.mime === 'string' && c.mime ? { mime: c.mime } : {}),
+          ...(typeof c.poster_url === 'string' && c.poster_url ? { poster_url: c.poster_url } : {}),
         },
       }
     case 'audio':
-      return { step_type: 'send_media', step_config: { kind: 'audio', link: c.url } }
+      return {
+        step_type: 'send_media',
+        step_config: {
+          kind: 'audio',
+          link: c.url,
+          ...(typeof c.filename === 'string' && c.filename ? { filename: c.filename } : {}),
+          ...(typeof c.size === 'number' ? { size: c.size } : {}),
+          ...(typeof c.mime === 'string' && c.mime ? { mime: c.mime } : {}),
+        },
+      }
     case 'list':
       return { step_type: 'send_list', step_config: c }
     case 'template':
@@ -130,17 +144,19 @@ function toStep(node: AutomationNodeRow): BuilderStepInput {
     case 'whatsapp_form':
       return { step_type: 'send_flow', step_config: { flow_id: c.flow_id ?? '' } }
     case 'payment':
-      return { step_type: 'send_message', step_config: { text: paymentText(c) } }
+      // Payment was removed from the flow builder. Compile to a noop so
+      // any pre-existing saved flow skips it cleanly at runtime instead of
+      // sending a misleading payment message or crashing.
+      return { step_type: 'noop', step_config: { skipped_removed: 'payment' } }
     // ---- Actions palette ----
     case 'save_attribute':
       return { step_type: 'update_contact_field', step_config: { field: c.field ?? '', value: c.value ?? '' } }
     case 'add_tag':
       return { step_type: 'add_tag', step_config: { tag_id: c.tag_id ?? '' } }
     case 'google_sheet':
-      // No Sheets integration in the engine yet — runs as a logged skip.
-      return { step_type: 'google_sheet', step_config: c }
+      return { step_type: 'noop', step_config: { skipped_removed: 'google_sheet' } }
     case 'meta_capi':
-      return { step_type: 'meta_capi', step_config: c }
+      return { step_type: 'noop', step_config: { skipped_removed: 'meta_capi' } }
     case 'time_delay':
       return { step_type: 'wait', step_config: { amount: c.amount, unit: c.unit } }
     case 'webhook':
@@ -300,14 +316,30 @@ function toNodeType(stepType: string, config: Record<string, unknown>): {
       return { type: 'template', config }
     case 'send_media': {
       const kind = String(config.kind ?? 'image')
-      const base = { url: String(config.link ?? ''), caption: String(config.caption ?? '') }
-      if (kind === 'audio') return { type: 'audio', config: { url: base.url } }
+      const base = {
+        url: String(config.link ?? ''),
+        caption: String(config.caption ?? ''),
+        ...(typeof config.size === 'number' ? { size: config.size } : {}),
+        ...(typeof config.mime === 'string' && config.mime ? { mime: config.mime } : {}),
+      }
+      if (kind === 'audio') {
+        return {
+          type: 'audio',
+          config: {
+            url: base.url,
+            ...(typeof config.filename === 'string' && config.filename ? { filename: config.filename } : {}),
+            ...(typeof config.size === 'number' ? { size: config.size } : {}),
+            ...(typeof config.mime === 'string' && config.mime ? { mime: config.mime } : {}),
+          },
+        }
+      }
       return {
         type: 'media',
         config: {
           media_kind: ['image', 'video', 'document'].includes(kind) ? kind : 'image',
           ...base,
           filename: String(config.filename ?? ''),
+          ...(typeof config.poster_url === 'string' && config.poster_url ? { poster_url: config.poster_url } : {}),
         },
       }
     }
@@ -481,14 +513,14 @@ export function validateGraphConfig(
     }
   }
 
-  // Condition routing handles. Both unwired is a hard error (the step
-  // goes nowhere); exactly one unwired is an advisory warning — that
-  // branch just dead-ends, which the author may intend.
+  // Condition routing handles. All three unwired is a hard error; missing
+  // individual branches are advisory warnings.
   for (const n of nodes.filter((x) => x.type === 'condition')) {
     const has = new Set((out.get(n.id) ?? []).map((e) => e.source_handle))
     const missingYes = !has.has('yes')
     const missingNo = !has.has('no')
-    if (missingYes && missingNo) {
+    const missingNext = !has.has('next')
+    if (missingYes && missingNo && missingNext) {
       issues.push({
         path: `nodes.${n.id}`,
         message: 'condition node has no branches connected',
@@ -497,14 +529,14 @@ export function validateGraphConfig(
       if (missingYes) {
         issues.push({
           path: `nodes.${n.id}.yes`,
-          message: 'condition "Yes" branch is not connected — that path ends here',
+          message: 'condition "When True" branch is not connected — that path ends here',
           severity: 'warning',
         })
       }
       if (missingNo) {
         issues.push({
           path: `nodes.${n.id}.no`,
-          message: 'condition "No" branch is not connected — that path ends here',
+          message: 'condition "When False" branch is not connected — that path ends here',
           severity: 'warning',
         })
       }
@@ -552,14 +584,12 @@ function validateOneNode(n: AutomationNodeRow, path: string, issues: GraphValida
     case 'whatsapp_form':
       if (!str(c.flow_id)) issues.push({ path: `${path}.flow_id`, message: 'a published form is required' })
       return
-    case 'payment': {
-      const amt = Number(c.amount)
-      if (!Number.isFinite(amt) || amt <= 0) {
-        issues.push({ path: `${path}.amount`, message: 'payment amount must be greater than 0' })
-      }
-      if (!str(c.currency)) issues.push({ path: `${path}.currency`, message: 'currency is required' })
+    case 'payment':
+      issues.push({
+        path,
+        message: 'Removed node type "Payment" is no longer supported — delete this node before publishing',
+      })
       return
-    }
     case 'save_attribute':
       if (!str(c.field)) issues.push({ path: `${path}.field`, message: 'attribute is required' })
       if (c.value === undefined || c.value === null || c.value === '') {
@@ -570,10 +600,16 @@ function validateOneNode(n: AutomationNodeRow, path: string, issues: GraphValida
       if (!str(c.tag_id)) issues.push({ path: `${path}.tag_id`, message: 'tag is required' })
       return
     case 'google_sheet':
-      if (!str(c.spreadsheet)) issues.push({ path: `${path}.spreadsheet`, message: 'spreadsheet is required' })
+      issues.push({
+        path,
+        message: 'Removed node type "Google Sheet" is no longer supported — delete this node before publishing',
+      })
       return
     case 'meta_capi':
-      if (!str(c.event_type)) issues.push({ path: `${path}.event_type`, message: 'event type is required' })
+      issues.push({
+        path,
+        message: 'Removed node type "Meta Conversion API" is no longer supported — delete this node before publishing',
+      })
       return
     case 'time_delay': {
       const amt = Number(c.amount)
@@ -610,6 +646,12 @@ function validateOneNode(n: AutomationNodeRow, path: string, issues: GraphValida
       }
       return
     case 'condition':
+      if (isMultiConditionConfig(c)) {
+        for (const issue of validateMultiConditionConfig(c as unknown as Record<string, unknown>)) {
+          issues.push({ path: `${path}.${issue.path}`, message: issue.message })
+        }
+        return
+      }
       if (!str(c.subject)) issues.push({ path: `${path}.subject`, message: 'condition subject is required' })
       if (!str(c.operand)) issues.push({ path: `${path}.operand`, message: 'condition operand is required' })
       return

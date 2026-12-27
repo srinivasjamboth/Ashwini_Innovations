@@ -1,5 +1,6 @@
 import type { AutomationTriggerType } from '@/types'
 import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
+import { isMultiConditionConfig, validateMultiConditionConfig } from './condition'
 
 // ------------------------------------------------------------
 // Pre-flight config validation for automations about to be activated.
@@ -138,6 +139,12 @@ function validateOne(step: StepLike, path: string, issues: ValidationIssue[]): v
       }
       break
     case 'condition':
+      if (isMultiConditionConfig(c)) {
+        for (const issue of validateMultiConditionConfig(c as unknown as Record<string, unknown>)) {
+          issues.push({ path: `${path}.${issue.path}`, message: issue.message })
+        }
+        break
+      }
       if (!nonEmpty(c.subject)) {
         issues.push({ path: `${path}.subject`, message: 'condition subject is required' })
       }
