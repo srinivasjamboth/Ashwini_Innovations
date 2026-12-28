@@ -3,24 +3,46 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { Contact, CustomField, MessageTemplate } from '@/types';
-import { carouselScopes, parseCarousel } from '@/lib/whatsapp/carousel';
+import {
+  extractTemplateVariableScopes,
+  findMissingCsvColumns,
+  formatHeaderWithSample,
+  resolveScopeValue,
+  type BroadcastCsvHeader,
+  type BroadcastVariableSourceType,
+  type TemplateVariableScope,
+  type VariableMapping,
+} from '@/lib/broadcast-csv-variables';
+import { resolveGroupContactIds } from '@/lib/contacts/group-api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { ArrowLeft, ArrowRight, Eye, ImageIcon, Images, Loader2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  ImageIcon,
+  Images,
+  Loader2,
+} from 'lucide-react';
 import { useTranslations } from 'next-intl';
 
-type VariableType = 'static' | 'field' | 'custom_field';
-
-interface VariableMapping {
-  type: VariableType;
-  value: string;
+interface PreviewRowData {
+  rowNumber: number;
+  phone: string;
+  phoneNormalized: string | null;
+  cells: Record<string, string>;
 }
 
 interface Step3Props {
@@ -30,6 +52,14 @@ interface Step3Props {
   /** Media URL for an IMAGE/VIDEO/DOCUMENT header, when the template has one. */
   headerMediaUrl: string;
   onHeaderMediaUrlChange: (url: string) => void;
+  /** Uploaded staged CSV context (present only when a CSV is attached). */
+  csvUploadId?: string;
+  csvHeaders?: BroadcastCsvHeader[];
+  csvValidRowCount?: number;
+  csvPreviewRows?: PreviewRowData[];
+  /** Optional mixed group IDs (non-CSV recipients). */
+  mixedGroupIds?: string[];
+  excludeTagIds?: string[];
   onNext: () => void;
   onBack: () => void;
 }
@@ -54,6 +84,7 @@ const contactFields = [
   { value: 'name', labelKey: 'name' },
   { value: 'phone', labelKey: 'phone' },
   { value: 'email', labelKey: 'email' },
+  { value: 'company', labelKey: 'company' },
 ];
 
 const SAMPLE_CONTACT: Contact = {
@@ -68,12 +99,51 @@ const SAMPLE_CONTACT: Contact = {
   updated_at: new Date().toISOString(),
 };
 
+/**
+ * Encode a grouped dropdown option into a single flat string so the
+ * Select component can display:
+ *   - "CSV columns" (only when a CSV is uploaded)
+ *   - "Contact fields"
+ *   - "Custom fields"
+ *   - "Fixed text"
+ */
+function encodeSourceOption(type: BroadcastVariableSourceType, value: string): string {
+  if (type === 'static') return 'static:';
+  return `${type}:${value}`;
+}
+
+function decodeSourceOption(encoded: string): {
+  type: BroadcastVariableSourceType;
+  value: string;
+} {
+  if (encoded === 'static:') return { type: 'static', value: '' };
+  const sep = encoded.indexOf(':');
+  if (sep < 0) return { type: 'static', value: '' };
+  const type = encoded.slice(0, sep) as BroadcastVariableSourceType;
+  const value = encoded.slice(sep + 1);
+  if (
+    type === 'csv_column' ||
+    type === 'field' ||
+    type === 'custom_field' ||
+    type === 'static'
+  ) {
+    return { type, value };
+  }
+  return { type: 'static', value: '' };
+}
+
 export function Step3Personalize({
   template,
   variables,
   onUpdate,
   headerMediaUrl,
   onHeaderMediaUrlChange,
+  csvUploadId,
+  csvHeaders,
+  csvValidRowCount,
+  csvPreviewRows,
+  mixedGroupIds,
+  excludeTagIds,
   onNext,
   onBack,
 }: Step3Props) {
@@ -86,8 +156,19 @@ export function Step3Personalize({
   >(new Map());
   const [loadingPreview, setLoadingPreview] = useState(true);
 
-  // Load user's custom fields + a representative contact for the
-  // live preview. Fall back to sample data if no contacts exist yet.
+  // CSV "Previewing as" paging — fetches one row at a time from DB if
+  // the user steps past the cached initial preview slice.
+  const [previewIndex, setPreviewIndex] = useState(0);
+  const [fetchedRow, setFetchedRow] = useState<PreviewRowData | null>(null);
+  const [loadingRow, setLoadingRow] = useState(false);
+
+  // Mixed-audience warning count: recipients that do NOT come from CSV.
+  const [nonCsvCount, setNonCsvCount] = useState(0);
+
+  const hasCsv = Boolean(csvUploadId && csvHeaders && csvHeaders.length > 0);
+  const totalPreviewRows = hasCsv ? (csvValidRowCount ?? csvPreviewRows?.length ?? 0) : 0;
+
+  // Load user's custom fields + a representative contact for the live preview.
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -129,35 +210,105 @@ export function Step3Personalize({
     };
   }, []);
 
-  const placeholders = useMemo(() => {
-    const matches = template.body_text.match(/\{\{(\d+)\}\}/g);
-    if (!matches) return [];
-    return [...new Set(matches)].sort();
-  }, [template.body_text]);
+  // Compute non-CSV recipient count when mixed groups are attached to a CSV.
+  useEffect(() => {
+    if (!csvUploadId || !mixedGroupIds || mixedGroupIds.length === 0) {
+      setNonCsvCount(0);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const supabase = createClient();
+        const ids = await resolveGroupContactIds(supabase, mixedGroupIds);
+        if (cancelled) return;
+        let filteredIds = ids;
+        if (excludeTagIds && excludeTagIds.length > 0 && ids.length > 0) {
+          const { data: excl } = await supabase
+            .from('contact_tags')
+            .select('contact_id')
+            .in('tag_id', excludeTagIds);
+          const exclSet = new Set((excl ?? []).map((r) => r.contact_id));
+          filteredIds = ids.filter((id) => !exclSet.has(id));
+        }
+        if (!cancelled) setNonCsvCount(filteredIds.length);
+      } catch {
+        if (!cancelled) setNonCsvCount(0);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [csvUploadId, mixedGroupIds, excludeTagIds]);
 
-  // Carousel templates map one row per per-recipient card scope (each
-  // card's text variables + each URL button's trailing variable) on top
-  // of the body placeholders. The keys (`card.0.text.1`, …) ride in the
-  // same `variables` record — the send planner splits the two key spaces
-  // — so sources/fallbacks/cleaning behave identically for every scope.
-  const carouselScopesList = useMemo(() => {
-    if (template.header_type !== 'carousel') return [];
-    const data = parseCarousel(template.carousel);
-    return data ? carouselScopes(data) : [];
-  }, [template]);
+  // Clamp preview index if the CSV was swapped/removed.
+  useEffect(() => {
+    if (previewIndex >= totalPreviewRows && totalPreviewRows > 0) {
+      setPreviewIndex(0);
+    }
+  }, [previewIndex, totalPreviewRows]);
 
-  // Templates with an IMAGE/VIDEO/DOCUMENT header need a media URL at
-  // send time — Meta requires the media component on every delivery and
-  // rejects the broadcast without it. The field is hidden for text-only
-  // headers.
+  // Fetch the active CSV row when stepping past the initial cached slice.
+  useEffect(() => {
+    if (!hasCsv || !csvUploadId) {
+      setFetchedRow(null);
+      return;
+    }
+    if (csvPreviewRows && previewIndex < csvPreviewRows.length) {
+      setFetchedRow(csvPreviewRows[previewIndex]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRow(true);
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/whatsapp/broadcast/csv-uploads/${csvUploadId}?offset=${previewIndex}&limit=1&stats=0&validOnly=1`,
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const row = data.previewRows?.[0] ?? null;
+        if (!cancelled) setFetchedRow(row);
+      } finally {
+        if (!cancelled) setLoadingRow(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasCsv, csvUploadId, csvPreviewRows, previewIndex]);
+
+  // All variable scopes: dynamic TEXT header {{1}}, body {{1}}..{{N}},
+  // dynamic URL button {{1}}, and carousel card scopes.
+  const allScopes = useMemo(
+    () => extractTemplateVariableScopes(template),
+    [template],
+  );
+
+  const headerScopes = useMemo(
+    () => allScopes.filter((s) => s.kind === 'header'),
+    [allScopes],
+  );
+  const bodyScopes = useMemo(
+    () => allScopes.filter((s) => s.kind === 'body'),
+    [allScopes],
+  );
+  const buttonScopes = useMemo(
+    () => allScopes.filter((s) => s.kind === 'button'),
+    [allScopes],
+  );
+  const carouselScopeList = useMemo(
+    () =>
+      allScopes.filter(
+        (s) => s.kind === 'carousel_text' || s.kind === 'carousel_url',
+      ),
+    [allScopes],
+  );
+
   const mediaHeaderType = isMediaHeaderType(template.header_type)
     ? template.header_type
     : null;
 
-  // Seed the field with the template's stored sample URL the first time
-  // we land on a media-header template, so the common "reuse the
-  // approved media" case needs no typing. Only seeds when empty to avoid
-  // clobbering a URL the user already edited.
   useEffect(() => {
     if (mediaHeaderType && !headerMediaUrl && template.header_media_url) {
       onHeaderMediaUrlChange(template.header_media_url);
@@ -173,60 +324,95 @@ export function Step3Personalize({
     return null;
   }, [mediaHeaderType, headerMediaUrl]);
 
-  /**
-   * A placeholder is "unmapped" if the user hasn't picked either a
-   * static value or a field/custom-field source. Blocks Next until
-   * every placeholder has something — otherwise the broadcast would
-   * ship with empty strings and confuse recipients.
-   */
+  // Detect any mapping pointing at a CSV column missing from the current file.
+  const missingCsvMap = useMemo(() => {
+    const missing = findMissingCsvColumns(
+      variables,
+      csvHeaders ?? [],
+      allScopes.map((s) => s.key),
+    );
+    return new Map(missing.map((m) => [m.scopeKey, m.columnKey]));
+  }, [variables, csvHeaders, allScopes]);
+
   const unmappedKeys = useMemo(() => {
     const missing: string[] = [];
-    for (const placeholder of placeholders) {
-      const key = placeholder.replace(/^\{\{|\}\}$/g, '');
-      const mapping = variables[key];
-      if (!mapping || !mapping.value?.trim()) {
-        missing.push(placeholder);
-      }
-    }
-    for (const scope of carouselScopesList) {
+    for (const scope of allScopes) {
       const mapping = variables[scope.key];
-      if (!mapping || !mapping.value?.trim()) {
+      if (!mapping) {
+        missing.push(scope.label);
+        continue;
+      }
+      if (mapping.type === 'csv_column') {
+        if (!mapping.value?.trim() || missingCsvMap.has(scope.key)) {
+          missing.push(scope.label);
+        }
+      } else if (!mapping.value?.trim()) {
         missing.push(scope.label);
       }
     }
     return missing;
-  }, [placeholders, carouselScopesList, variables]);
+  }, [allScopes, variables, missingCsvMap]);
 
   function updateVariable(key: string, patch: Partial<VariableMapping>) {
-    const current = variables[key] ?? { type: 'static' as VariableType, value: '' };
+    const current: VariableMapping = variables[key] ?? {
+      type: 'static',
+      value: '',
+    };
     onUpdate({
       ...variables,
       [key]: { ...current, ...patch },
     });
   }
 
-  /**
-   * Shared mapping-row markup — one instance per body placeholder and,
-   * for carousel templates, one per per-card variable scope. A plain
-   * inline function (not a component) so the rows keep stable DOM
-   * identity across renders. `sample` is the template's own sample
-   * value, shown as the mapping hint.
-   */
-  function mappingRow(key: string, badge: string, sample?: string) {
-    const mapping = variables[key] ?? { type: 'static' as VariableType, value: '' };
+  function sourceDisplayLabel(mapping: VariableMapping): string {
+    if (mapping.type === 'static') return t('personalize.typeStatic');
+    if (mapping.type === 'csv_column') {
+      const h = (csvHeaders ?? []).find(
+        (hdr) => hdr.key.toLowerCase() === mapping.value.toLowerCase(),
+      );
+      if (!h) return `Missing: ${mapping.value}`;
+      return formatHeaderWithSample(h);
+    }
+    if (mapping.type === 'field') {
+      const match = contactFields.find((f) => f.value === mapping.value);
+      return match ? t(`personalize.fieldMap.${match.labelKey}`) : mapping.value;
+    }
+    if (mapping.type === 'custom_field') {
+      const match = customFields.find((f) => f.id === mapping.value);
+      return match ? match.field_name : mapping.value;
+    }
+    return '';
+  }
+
+  function mappingRow(scope: TemplateVariableScope) {
+    const mapping: VariableMapping = variables[scope.key] ?? {
+      type: 'static',
+      value: '',
+    };
+    const isMissingColumn = missingCsvMap.has(scope.key);
+    const selectValue =
+      mapping.type === 'static'
+        ? 'static:'
+        : mapping.value
+          ? encodeSourceOption(mapping.type, mapping.value)
+          : null;
 
     return (
       <div
-        key={key}
-        className="rounded-xl border border-border bg-card/50 p-4"
+        key={scope.key}
+        className={`rounded-xl border p-4 ${
+          isMissingColumn
+            ? 'border-red-500/50 bg-red-500/5'
+            : 'border-border bg-card/50'
+        }`}
       >
-        <div className="mb-3 flex items-center gap-2">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center rounded-md bg-primary/10 px-2 py-0.5 text-xs font-mono font-medium text-primary">
-            {badge}
+            {scope.badge}
           </span>
-          {sample ? (
+          {scope.sample ? (
             <span className="truncate text-xs text-muted-foreground">
-              {t('personalize.sampleHint', { sample })}
+              {t('personalize.sampleHint', { sample: scope.sample })}
             </span>
           ) : null}
         </div>
@@ -234,139 +420,201 @@ export function Step3Personalize({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-              {t('personalize.type')}
+              Source
             </label>
             <Select
-              value={mapping.type}
-              onValueChange={(val) =>
-                updateVariable(key, {
-                  type: val as VariableType,
-                  value: '',
-                })
-              }
+              value={selectValue}
+              onValueChange={(encoded) => {
+                if (!encoded) return;
+                const decoded = decodeSourceOption(encoded);
+                updateVariable(scope.key, {
+                  type: decoded.type,
+                  value: decoded.type === 'static' ? (mapping.type === 'static' ? mapping.value : '') : decoded.value,
+                });
+              }}
             >
               <SelectTrigger className="w-full border-border bg-muted text-foreground">
-                <SelectValue />
+                <SelectValue placeholder="Choose source...">
+                  {() =>
+                    selectValue ? sourceDisplayLabel(mapping) : 'Choose source...'
+                  }
+                </SelectValue>
               </SelectTrigger>
-              <SelectContent className="border-border bg-popover">
-                <SelectItem value="static">{t('personalize.typeStatic')}</SelectItem>
-                <SelectItem value="field">{t('personalize.typeContact')}</SelectItem>
-                <SelectItem value="custom_field">
-                  {t('personalize.typeCustom')}
-                </SelectItem>
+              <SelectContent className="border-border bg-popover max-h-80">
+                {hasCsv && csvHeaders && csvHeaders.length > 0 && (
+                  <SelectGroup>
+                    <SelectLabel>CSV columns</SelectLabel>
+                    {csvHeaders.map((h) => (
+                      <SelectItem
+                        key={`csv:${h.key}`}
+                        value={encodeSourceOption('csv_column', h.key)}
+                      >
+                        <span className="truncate">
+                          {formatHeaderWithSample(h)}
+                        </span>
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                )}
+
+                <SelectGroup>
+                  <SelectLabel>Contact fields</SelectLabel>
+                  {contactFields.map((field) => (
+                    <SelectItem
+                      key={`field:${field.value}`}
+                      value={encodeSourceOption('field', field.value)}
+                    >
+                      {t(`personalize.fieldMap.${field.labelKey}`)}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+
+                <SelectGroup>
+                  <SelectLabel>Custom fields</SelectLabel>
+                  {loadingFields ? (
+                    <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                      {t('personalize.loadingFields')}
+                    </div>
+                  ) : customFields.length === 0 ? (
+                    <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                      {t('personalize.noCustomFields')}
+                    </div>
+                  ) : (
+                    customFields.map((f) => (
+                      <SelectItem
+                        key={`cf:${f.id}`}
+                        value={encodeSourceOption('custom_field', f.id)}
+                      >
+                        {f.field_name}
+                      </SelectItem>
+                    ))
+                  )}
+                </SelectGroup>
+
+                <SelectGroup>
+                  <SelectLabel>Fixed text</SelectLabel>
+                  <SelectItem value="static:">
+                    {t('personalize.typeStatic')}
+                  </SelectItem>
+                </SelectGroup>
               </SelectContent>
             </Select>
           </div>
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-              {mapping.type === 'static' ? t('personalize.staticValue') : t('personalize.contactField')}
+              {mapping.type === 'static'
+                ? t('personalize.staticValue')
+                : 'If empty, use'}
             </label>
             {mapping.type === 'static' ? (
               <Input
                 value={mapping.value}
                 onChange={(e) =>
-                  updateVariable(key, { value: e.target.value })
+                  updateVariable(scope.key, { value: e.target.value })
                 }
                 placeholder={t('personalize.enterValue')}
                 className="border-border bg-muted text-foreground placeholder:text-muted-foreground"
               />
-            ) : mapping.type === 'field' ? (
-              <Select
-                value={mapping.value || null}
-                onValueChange={(val) =>
-                  updateVariable(key, { value: val || '' })
-                }
-              >
-                <SelectTrigger className="w-full border-border bg-muted text-foreground">
-                  <SelectValue placeholder={t('personalize.selectContactField')} />
-                </SelectTrigger>
-                <SelectContent className="border-border bg-popover">
-                  {contactFields.map((field) => (
-                    <SelectItem key={field.value} value={field.value}>
-                      {t(`personalize.fieldMap.${field.labelKey}`)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
             ) : (
-              <Select
-                value={mapping.value || null}
-                onValueChange={(val) =>
-                  updateVariable(key, { value: val || '' })
+              <Input
+                value={mapping.fallback ?? ''}
+                onChange={(e) =>
+                  updateVariable(scope.key, { fallback: e.target.value })
                 }
-              >
-                <SelectTrigger className="w-full border-border bg-muted text-foreground">
-                  <SelectValue
-                    placeholder={
-                      loadingFields
-                        ? t('personalize.loadingFields')
-                        : customFields.length === 0
-                          ? t('personalize.noCustomFields')
-                          : t('personalize.selectCustomField')
-                    }
-                  />
-                </SelectTrigger>
-                <SelectContent className="border-border bg-popover">
-                  {customFields.map((f) => (
-                    <SelectItem key={f.id} value={f.id}>
-                      {f.field_name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                placeholder="Optional fallback (skip row if blank)"
+                className="border-border bg-muted text-foreground placeholder:text-muted-foreground"
+              />
             )}
           </div>
         </div>
+
+        {isMissingColumn && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              Column not found in the current file ({mapping.value || 'empty'}). Please choose another source before continuing.
+            </span>
+          </div>
+        )}
+
+        {!isMissingColumn &&
+          mapping.type === 'csv_column' &&
+          nonCsvCount > 0 && (
+            <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                {nonCsvCount.toLocaleString()} recipients do not come from the CSV, so this column is empty for them. Add a fallback or choose a field available to everyone.
+              </span>
+            </div>
+          )}
       </div>
     );
   }
 
-  /**
-   * Substitute placeholders using the first real contact where
-   * possible. Placeholders keyed by "{{N}}" map to variable key "N".
-   */
-  const previewText = useMemo(() => {
-    const contact = firstContact ?? SAMPLE_CONTACT;
-    const customValues = firstContact
-      ? firstContactCustomValues
-      : new Map<string, string>();
-
-    let text = template.body_text;
-    for (const placeholder of placeholders) {
-      const key = placeholder.replace(/^\{\{|\}\}$/g, '');
-      const mapping = variables[key];
-      let replacement = placeholder;
-
-      if (mapping) {
-        if (mapping.type === 'static' && mapping.value) {
-          replacement = mapping.value;
-        } else if (mapping.type === 'field' && mapping.value) {
-          const fieldMap: Record<string, string | undefined> = {
-            name: contact.name,
-            phone: contact.phone,
-            email: contact.email,
-            company: contact.company,
-          };
-          replacement = fieldMap[mapping.value] ?? placeholder;
-        } else if (mapping.type === 'custom_field' && mapping.value) {
-          replacement = customValues.get(mapping.value) || placeholder;
-        }
-      }
-      text = text.replaceAll(placeholder, replacement);
+  // Live preview computed using the exact shared resolver against the
+  // active CSV row (when uploaded) or the latest DB contact / sample.
+  const previewHeaderText = useMemo(() => {
+    if (template.header_type !== 'text' || !template.header_content) return '';
+    let text = template.header_content;
+    for (const scope of headerScopes) {
+      const res = resolveScopeValue({
+        mapping: variables[scope.key],
+        scope,
+        source: hasCsv ? 'csv' : 'contact',
+        contact: hasCsv ? null : (firstContact ?? SAMPLE_CONTACT),
+        customValues: hasCsv ? null : firstContactCustomValues,
+        csvCells: hasCsv ? (fetchedRow?.cells ?? null) : null,
+      });
+      text = text.replace(/\{\{1\}\}/g, res.ok ? res.value : '{{1}}');
     }
     return text;
   }, [
-    template.body_text,
+    template.header_type,
+    template.header_content,
+    headerScopes,
     variables,
-    placeholders,
+    hasCsv,
+    fetchedRow,
     firstContact,
     firstContactCustomValues,
   ]);
 
-  const previewLabel = firstContact
-    ? firstContact.name || firstContact.phone
-    : t('personalize.previewSample');
+  const previewText = useMemo(() => {
+    let text = template.body_text;
+    for (const scope of bodyScopes) {
+      const res = resolveScopeValue({
+        mapping: variables[scope.key],
+        scope,
+        source: hasCsv ? 'csv' : 'contact',
+        contact: hasCsv ? null : (firstContact ?? SAMPLE_CONTACT),
+        customValues: hasCsv ? null : firstContactCustomValues,
+        csvCells: hasCsv ? (fetchedRow?.cells ?? null) : null,
+      });
+      const token = `{{${scope.varIndex}}}`;
+      text = text.replaceAll(token, res.ok ? res.value : token);
+    }
+    return text;
+  }, [
+    template.body_text,
+    bodyScopes,
+    variables,
+    hasCsv,
+    fetchedRow,
+    firstContact,
+    firstContactCustomValues,
+  ]);
+
+  const previewLabel = hasCsv && fetchedRow
+    ? `Row ${fetchedRow.rowNumber} · ${fetchedRow.phone}`
+    : firstContact
+      ? firstContact.name || firstContact.phone
+      : t('personalize.previewSample');
+
+  const canProceed =
+    unmappedKeys.length === 0 &&
+    missingCsvMap.size === 0 &&
+    headerMediaError === null;
 
   return (
     <div className="space-y-6">
@@ -419,26 +667,38 @@ export function Step3Personalize({
         </div>
       )}
 
-      {placeholders.length === 0 &&
-      carouselScopesList.length === 0 &&
-      !mediaHeaderType ? (
+      {allScopes.length === 0 && !mediaHeaderType ? (
         <div className="rounded-xl border border-border bg-card/50 p-6 text-center">
           <p className="text-sm text-muted-foreground">
             {t('personalize.noPreview')}
           </p>
         </div>
-      ) : placeholders.length > 0 ? (
-        <div className="space-y-4">
-          {placeholders.map((placeholder) =>
-            mappingRow(placeholder.replace(/^\{\{|\}\}$/g, ''), placeholder),
-          )}
-        </div>
       ) : null}
 
-      {/* Carousel card scopes — every card text variable and every URL
-          button's trailing variable, one mapping row each, using the
-          identical sources UI as the body placeholders. */}
-      {carouselScopesList.length > 0 && (
+      {headerScopes.length > 0 && (
+        <div className="space-y-3">
+          <h3 className="text-sm font-medium text-foreground">Header variable</h3>
+          {headerScopes.map((s) => mappingRow(s))}
+        </div>
+      )}
+
+      {bodyScopes.length > 0 && (
+        <div className="space-y-3">
+          {headerScopes.length > 0 || buttonScopes.length > 0 ? (
+            <h3 className="text-sm font-medium text-foreground">Body variables</h3>
+          ) : null}
+          {bodyScopes.map((s) => mappingRow(s))}
+        </div>
+      )}
+
+      {buttonScopes.length > 0 && (
+        <div className="space-y-3">
+          <h3 className="text-sm font-medium text-foreground">Dynamic URL button variables</h3>
+          {buttonScopes.map((s) => mappingRow(s))}
+        </div>
+      )}
+
+      {carouselScopeList.length > 0 && (
         <div className="space-y-4">
           <div className="flex items-center gap-2 pt-1">
             <Images className="h-4 w-4 text-primary" />
@@ -446,25 +706,56 @@ export function Step3Personalize({
               {t('personalize.carouselScopesTitle')}
             </h3>
           </div>
-          {carouselScopesList.map((scope) =>
-            mappingRow(scope.key, scope.label, scope.sample || undefined),
-          )}
+          {carouselScopeList.map((s) => mappingRow(s))}
         </div>
       )}
 
-      {/* Live Preview — rendered as a WhatsApp-style bubble so the user
-          sees approximately what the recipient will see. */}
+      {/* Live Preview — steps through real uploaded CSV rows when available. */}
       <div className="rounded-xl border border-border bg-card/50 p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <Eye className="h-4 w-4 text-primary" />
-          <p className="text-sm font-medium text-foreground">{t('personalize.preview')}</p>
-          <span className="text-xs text-muted-foreground">({previewLabel})</span>
-          {loadingPreview && (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Eye className="h-4 w-4 text-primary" />
+            <p className="text-sm font-medium text-foreground">{t('personalize.preview')}</p>
+            <span className="text-xs text-muted-foreground">({previewLabel})</span>
+            {(loadingPreview || loadingRow) && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+            )}
+          </div>
+          {hasCsv && totalPreviewRows > 1 && (
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="Previous CSV row"
+                disabled={previewIndex === 0 || loadingRow}
+                onClick={() => setPreviewIndex((i) => Math.max(0, i - 1))}
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </Button>
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {previewIndex + 1} / {totalPreviewRows.toLocaleString()}
+              </span>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="Next CSV row"
+                disabled={previewIndex >= totalPreviewRows - 1 || loadingRow}
+                onClick={() =>
+                  setPreviewIndex((i) => Math.min(totalPreviewRows - 1, i + 1))
+                }
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           )}
         </div>
         <div className="rounded-lg bg-[#0e1a12] p-3">
-          <div className="ml-auto max-w-[85%] rounded-lg bg-primary/30 px-3 py-2 shadow-sm">
+          <div className="ml-auto max-w-[85%] rounded-lg bg-primary/30 px-3 py-2 shadow-sm space-y-1">
+            {previewHeaderText ? (
+              <p className="text-sm font-semibold text-primary">
+                {previewHeaderText}
+              </p>
+            ) : null}
             <p className="whitespace-pre-wrap text-sm text-primary">
               {previewText}
             </p>
@@ -472,7 +763,13 @@ export function Step3Personalize({
         </div>
       </div>
 
-      {unmappedKeys.length > 0 && (
+      {missingCsvMap.size > 0 && (
+        <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+          One or more mappings point to columns missing from the current CSV file. Re-select them before continuing.
+        </div>
+      )}
+
+      {missingCsvMap.size === 0 && unmappedKeys.length > 0 && (
         <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
           {t.rich('personalize.unmappedWarning', {
             keys: unmappedKeys.join(', '),
@@ -492,7 +789,7 @@ export function Step3Personalize({
         </Button>
         <Button
           onClick={onNext}
-          disabled={unmappedKeys.length > 0 || headerMediaError !== null}
+          disabled={!canProceed}
           className="bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {t('next')}

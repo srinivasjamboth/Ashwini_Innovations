@@ -1117,7 +1117,8 @@
         "fieldMap": {
           "name": "Name",
           "phone": "Phone",
-          "email": "Email"
+          "email": "Email",
+          "company": "Company"
         }
       },
       "scheduleSend": {

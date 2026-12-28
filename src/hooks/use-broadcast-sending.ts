@@ -6,8 +6,14 @@ import { useAuth } from '@/hooks/use-auth';
 import { normalizeKey } from '@/lib/contacts/dedupe';
 import { getGroupNamesByIds, resolveGroupContactIds } from '@/lib/contacts/group-api';
 import type { BroadcastCsvRow } from '@/lib/broadcast-csv';
+import type {
+  BroadcastCsvHeader,
+  VariableMapping,
+} from '@/lib/broadcast-csv-variables';
 import type { CarouselSendValues } from '@/lib/whatsapp/carousel';
 import { Contact, MessageTemplate } from '@/types';
+
+export type { VariableMapping };
 
 export type CustomFieldOperator = 'is' | 'is_not' | 'contains';
 
@@ -40,6 +46,25 @@ export interface AudienceConfig {
   csvRows?: BroadcastCsvRow[];
   /** Display-only: name of the uploaded file, frozen on the campaign. */
   csvFileName?: string;
+  /** Staged server upload ID (migration 064) for CSV-column variables. */
+  csvUploadId?: string;
+  /** Normalized CSV column headers with first-row examples. */
+  csvHeaders?: BroadcastCsvHeader[];
+  /** Plain-text warnings from header normalization (duplicate/blank). */
+  csvHeaderWarnings?: string[];
+  /** DB-computed valid row count for the staged upload. */
+  csvValidRowCount?: number;
+  /** DB-computed total row count for the staged upload. */
+  csvTotalRowCount?: number;
+  /** Initial preview rows cached from upload response. */
+  csvPreviewRows?: Array<{
+    rowNumber: number;
+    phone: string;
+    phoneNormalized: string | null;
+    cells: Record<string, string>;
+  }>;
+  /** Optional group IDs combined with a CSV upload (mixed audience). */
+  mixedGroupIds?: string[];
   /** Contacts carrying any of these tags are subtracted from the result. */
   excludeTagIds?: string[];
 }
@@ -60,22 +85,11 @@ export interface RecipientEntry {
 }
 
 /**
- * Variable mapping — each template placeholder (by key, usually "1",
- * "2", …) is resolved at send time. `field` maps to a built-in contact
- * field (name/phone/email/company); `custom_field` maps to a
- * contact_custom_values.value row keyed by the custom_fields.id stored
- * in `value`.
- *
- * Carousel campaigns additionally map card-scoped keys produced by
- * `carouselScopes` (`card.0.text.1`, `card.2.button.1.url`) in this
- * same record. The key spaces are disjoint — positional body params
- * only ever take the numeric keys — which is what lets a carousel
- * reuse the existing sources/fallbacks machinery untouched.
+ * Variable mapping — re-exported from `@/lib/broadcast-csv-variables`
+ * so body, text-header, dynamic URL button, and carousel scopes share
+ * one unified shape (`static | field | custom_field | csv_column` with
+ * optional `fallback`).
  */
-export type VariableMapping =
-  | { type: 'static'; value: string }
-  | { type: 'field'; value: string }
-  | { type: 'custom_field'; value: string };
 
 interface BroadcastPayload {
   name: string;
@@ -144,8 +158,11 @@ function resolveMappingValue(
     return fieldMap[v.value] ?? '';
   }
 
-  // custom_field
-  return customValues?.get(v.value) ?? '';
+  // custom_field / csv_column (legacy non-staged path falls back to empty)
+  if (v.type === 'custom_field') {
+    return customValues?.get(v.value) ?? v.fallback ?? '';
+  }
+  return v.fallback ?? '';
 }
 
 /**

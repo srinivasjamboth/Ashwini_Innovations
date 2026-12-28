@@ -151,7 +151,28 @@ interface RecipientRow {
    * not been applied yet — the loader below degrades to omitting it.
    */
   carousel_params?: unknown;
+  /**
+   * Frozen per-recipient TEXT header {{1}} value (migration 064).
+   */
+  header_text_param?: string | null;
+  /**
+   * Frozen per-recipient URL button {{1}} overrides keyed by button
+   * index (migration 064).
+   */
+  button_params?: unknown;
   contact: { id?: string; phone?: string | null } | { id?: string; phone?: string | null }[] | null;
+}
+
+/** Parse untrusted `button_params` JSONB into `Record<number, string>` or null. */
+function parseButtonParams(value: unknown): Record<number, string> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out: Record<number, string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || idx < 0) continue;
+    if (typeof v === 'string' && v.trim()) out[idx] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /** Supabase renders an embedded to-one join as an object or a 1-array. */
@@ -197,7 +218,9 @@ export async function planBroadcastResume(
   const statuses = scopeStatuses(scope);
   const recipientSelect = db
     .from('broadcast_recipients')
-    .select('id, template_params, carousel_params, contact:contacts(id, phone)')
+    .select(
+      'id, template_params, carousel_params, header_text_param, button_params, contact:contacts(id, phone)',
+    )
     .eq('broadcast_id', broadcastId)
     .in('status', statuses)
     // Oldest first, so repeated capped passes chew through the backlog
@@ -207,17 +230,22 @@ export async function planBroadcastResume(
 
   let rows: RecipientRow[];
   if (recError) {
-    // `carousel_params` ships with migration 059 — resume correctly on
-    // a database where the SQL has not been applied yet by re-reading
-    // without it (carousels then send with their frozen body params and
-    // no per-recipient card values, i.e. exactly pre-migration output).
-    if (!isMissingColumnError(recError, 'carousel_params')) {
+    // Graceful fallback when migration 064 (header_text_param / button_params)
+    // or migration 059 (carousel_params) has not been applied yet.
+    const missing064 =
+      isMissingColumnError(recError, 'header_text_param') ||
+      isMissingColumnError(recError, 'button_params');
+    const missing059 = isMissingColumnError(recError, 'carousel_params');
+    if (!missing064 && !missing059) {
       console.error('[broadcast-resume] recipient load failed:', recError.message);
       throw new BroadcastError('internal', 'Failed to load recipients', 500);
     }
+    const fallbackSelect = missing059
+      ? 'id, template_params, contact:contacts(id, phone)'
+      : 'id, template_params, carousel_params, contact:contacts(id, phone)';
     const { data: fallbackRows, error: fallbackError } = await db
       .from('broadcast_recipients')
-      .select('id, template_params, contact:contacts(id, phone)')
+      .select(fallbackSelect)
       .eq('broadcast_id', broadcastId)
       .in('status', statuses)
       .order('created_at', { ascending: true });
@@ -225,7 +253,7 @@ export async function planBroadcastResume(
       console.error('[broadcast-resume] recipient load failed:', fallbackError.message);
       throw new BroadcastError('internal', 'Failed to load recipients', 500);
     }
-    rows = (fallbackRows ?? []) as RecipientRow[];
+    rows = (fallbackRows ?? []) as unknown as RecipientRow[];
   } else {
     rows = (rawRows ?? []) as RecipientRow[];
   }
@@ -324,12 +352,19 @@ export async function planBroadcastResume(
       const carouselValues = isCarouselTemplate
         ? parseCarouselSendValues(row.carousel_params)
         : null;
+      const headerTextParam =
+        typeof row.header_text_param === 'string' && row.header_text_param.trim()
+          ? row.header_text_param
+          : null;
+      const buttonParams = parseButtonParams(row.button_params);
       // Merge with the media-header override: a row keeps whichever
-      // send-time params apply, and neither is invented when absent.
+      // send-time params apply, and none are invented when absent.
       const messageParams =
-        headerOverride || carouselValues
+        headerOverride || carouselValues || headerTextParam || buttonParams
           ? {
               ...(headerOverride ? { headerMediaUrl: headerOverride } : {}),
+              ...(headerTextParam ? { headerText: headerTextParam } : {}),
+              ...(buttonParams ? { buttonParams } : {}),
               ...(carouselValues ? { carousel: carouselValues } : {}),
             }
           : undefined;

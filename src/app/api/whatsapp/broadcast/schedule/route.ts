@@ -38,6 +38,10 @@ interface ScheduledRecipient {
    * carousel campaign, so non-carousel inserts touch no new column.
    */
   carousel_params?: Record<string, unknown>;
+  /** Frozen per-recipient TEXT header {{1}} value (migration 064). */
+  header_text_param?: string | null;
+  /** Frozen per-recipient URL button {{1}} overrides (migration 064). */
+  button_params?: Record<string, string> | null;
   /** Audience provenance (migration 057): 'csv' rows carry a source_row
    *  line number so results can show which file line produced them. */
   source?: 'contact' | 'csv';
@@ -196,6 +200,13 @@ export async function POST(request: Request) {
         // planned any (carousel campaigns only, migration 059).
         ...(r.carousel_params && typeof r.carousel_params === 'object'
           ? { carousel_params: r.carousel_params }
+          : {}),
+        // Pass frozen header/button params (migration 064) when present.
+        ...(typeof r.header_text_param === 'string' && r.header_text_param.trim()
+          ? { header_text_param: r.header_text_param }
+          : {}),
+        ...(r.button_params && typeof r.button_params === 'object'
+          ? { button_params: r.button_params }
           : {}),
         // Pass provenance through when the client froze it (row-mode
         // CSV); otherwise the column defaults to 'contact' in the DB.

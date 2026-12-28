@@ -178,6 +178,10 @@ export const RATE_LIMITS = {
    *  far above any legitimate clicking (a person opens one sheet at a time)
    *  while bounding a script that hammers checkout or replays verify. */
   billing: { limit: 10, windowMs: 60_000 },
+  /** Broadcast CSV staging upload (multipart or JSON). 20/min per user. */
+  broadcastCsvUpload: { limit: 20, windowMs: 60_000 },
+  /** Broadcast CSV mapping / review / preview queries. 60/min per user. */
+  broadcastCsvMapping: { limit: 60, windowMs: 60_000 },
 } as const;
 
 /** Test-only helper. Clears the in-memory state so unit tests don't

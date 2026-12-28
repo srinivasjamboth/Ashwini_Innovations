@@ -3,10 +3,10 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import {
-  parseBroadcastCsvRows,
-  type BroadcastCsvRow,
-} from '@/lib/broadcast-csv';
-import { normalizeKey } from '@/lib/contacts/dedupe';
+  BROADCAST_CSV_MAX_BYTES,
+  type BroadcastCsvHeader,
+} from '@/lib/broadcast-csv-variables';
+import type { BroadcastCsvRow } from '@/lib/broadcast-csv';
 import { listAllGroups, resolveGroupContactIds } from '@/lib/contacts/group-api';
 import { buildSampleContactCsv } from '@/lib/contacts/csv-sample';
 import { usePlan } from '@/hooks/use-plan';
@@ -27,6 +27,7 @@ import {
   X,
   AlertTriangle,
   FolderClosed,
+  Trash2,
 } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 
@@ -49,13 +50,25 @@ interface AudienceConfig {
   /** Duplicate-preserving CSV rows — see use-broadcast-sending. */
   csvRows?: BroadcastCsvRow[];
   csvFileName?: string;
+  csvUploadId?: string;
+  csvHeaders?: BroadcastCsvHeader[];
+  csvHeaderWarnings?: string[];
+  csvValidRowCount?: number;
+  csvTotalRowCount?: number;
+  csvPreviewRows?: Array<{
+    rowNumber: number;
+    phone: string;
+    phoneNormalized: string | null;
+    cells: Record<string, string>;
+  }>;
+  mixedGroupIds?: string[];
   excludeTagIds?: string[];
 }
 
 /**
- * Whole-file review for the CSV audience. Counts are computed against
- * the real account (existing contacts, exclusion tags) so what the
- * operator sees here is exactly what the send will freeze.
+ * Whole-file review for the CSV audience. Counts are computed in the
+ * database against the real account (existing contacts, exclusion tags)
+ * so 50,000-row uploads stay responsive.
  */
 interface CsvReview {
   totalRows: number;
@@ -65,7 +78,7 @@ interface CsvReview {
   newContacts: number;
   existingContacts: number;
   excludedRows: number;
-  skipped: { phone: string; name?: string; sourceRow: number; reason: string }[];
+  invalidRows: number;
   rowsToSend: number;
   planBlock: 'contacts' | 'bulk_messages' | null;
 }
@@ -138,23 +151,15 @@ export function Step2SelectAudience({
   const [loadingFields, setLoadingFields] = useState(false);
   const [estimatedCount, setEstimatedCount] = useState<number | null>(null);
   const [loadingCount, setLoadingCount] = useState(false);
-  // The picked file's name, shown back to the user. The parsed rows
-  // themselves live on `audience.csvContacts` (owned by the wizard) so
-  // they survive stepping forward and back.
-  const [pickedCsvName, setPickedCsvName] = useState<string | null>(null);
+  // Upload state for the staged server CSV upload.
+  const [uploadingCsv, setUploadingCsv] = useState(false);
+  const [removingCsv, setRemovingCsv] = useState(false);
   const csvInputRef = useRef<HTMLInputElement>(null);
-  // Review computed once per uploaded file (see computeReview below).
+  // Review computed in the DB per uploaded file / exclusion tag set.
   const [review, setReview] = useState<CsvReview | null>(null);
-  // Skipped rows live here between the parse (file pick) and the
-  // review; kept out of `review` so the effect never reads stale state.
-  const [csvSkipped, setCsvSkipped] = useState<
-    { phone: string; name?: string; sourceRow: number; reason: string }[]
-  >([]);
 
-  const csvCount = audience.csvContacts?.length ?? 0;
-  // Only meaningful while the rows it produced are still in play —
-  // picking another audience type wipes `csvContacts`.
-  const csvFileName = csvCount > 0 ? pickedCsvName : null;
+  const csvCount = audience.csvValidRowCount ?? audience.csvContacts?.length ?? 0;
+  const csvFileName = audience.csvUploadId ? audience.csvFileName ?? null : null;
 
   // Tags are used both by the primary "Filter by Tags" audience type
   // AND by the exclude-list below — so always load once on mount.
@@ -253,18 +258,10 @@ export function Step2SelectAudience({
         else q = q.ilike('value', `%${value}%`);
         const { data } = await q;
         baseIds = new Set((data ?? []).map((r) => r.contact_id));
-      } else if (
-        audience.type === 'csv' &&
-        audience.csvContacts &&
-        audience.csvContacts.length > 0
-      ) {
-        // Row-mode: the promise is one message per valid ROW (repeats
-        // included), so the estimate must count rows, not unique
-        // contacts. minus whatever the exclusion list will drop.
-        setEstimatedCount(
-          (audience.csvRows?.length ?? audience.csvContacts.length) -
-            (review?.excludedRows ?? 0),
-        );
+      } else if (audience.type === 'csv' && audience.csvUploadId) {
+        const csvBase =
+          (audience.csvValidRowCount ?? 0) - (review?.excludedRows ?? 0);
+        setEstimatedCount(Math.max(0, csvBase));
         return;
       } else {
         // Partially-configured audience — wait for the user to finish.
@@ -317,149 +314,177 @@ export function Step2SelectAudience({
     const selected = e.target.files?.[0];
     if (!selected) return;
 
-    // Duplicate-PRESERVING mode: every valid row is its own recipient.
-    // The Contacts page importer keeps its skip-duplicates contract;
-    // only the broadcast audience sees a repeated number as a repeated
-    // message.
-    const result = parseBroadcastCsvRows(await selected.text());
-
-    if (!result.ok) {
+    if (selected.size > BROADCAST_CSV_MAX_BYTES) {
       toast.error(
-        result.error === 'missing_phone_column'
-          ? t('selectAudience.errorCsvMissingPhone')
-          : t('selectAudience.errorCsvParse'),
+        `CSV file exceeds the ${Math.round(BROADCAST_CSV_MAX_BYTES / (1024 * 1024))} MB limit.`,
       );
-      // Clear the input so re-picking the same corrected file still
-      // fires `change` (the browser suppresses it for an identical value).
       e.target.value = '';
-      setPickedCsvName(null);
-      setReview(null);
-      setCsvSkipped([]);
-      onUpdate({
-        ...audience,
-        csvContacts: undefined,
-        csvRows: undefined,
-        csvFileName: undefined,
-      });
       return;
     }
 
-    // Rows without a leading `+` and country code were refused (issue
-    // #586). Say so, or a spreadsheet export that stripped the `+` looks
-    // like a mysteriously smaller audience. The full list stays in the
-    // review block with a download.
-    if (result.review.skipped.length > 0) {
-      toast.warning(
-        t('selectAudience.csvInvalidPhones', { count: result.review.skipped.length }),
-      );
-    }
+    setUploadingCsv(true);
+    try {
+      const form = new FormData();
+      form.append('file', selected);
+      if (audience.csvUploadId) {
+        form.append('replaceUploadId', audience.csvUploadId);
+      }
+      if (audience.excludeTagIds?.length) {
+        form.append('excludeTagIds', JSON.stringify(audience.excludeTagIds));
+      }
 
-    setPickedCsvName(selected.name);
-    setCsvSkipped(result.review.skipped);
-    onUpdate({
-      ...audience,
-      // Legacy shape kept for Step1's preview wiring.
-      csvContacts: result.rows.map(({ phone, name }) =>
-        name ? { phone, name } : { phone }
-      ),
-      csvRows: result.rows,
-      csvFileName: selected.name,
-    });
+      const res = await fetch('/api/whatsapp/broadcast/csv-uploads', {
+        method: 'POST',
+        body: form,
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        toast.error(data?.error || t('selectAudience.errorCsvParse'));
+        e.target.value = '';
+        return;
+      }
+
+      const stats = data.stats as {
+        totalRows: number;
+        validRows: number;
+        uniqueNumbers: number;
+        repeatedRows: number;
+        invalidRows: number;
+        existingContacts: number;
+        newContacts: number;
+        excludedRows: number;
+      };
+
+      if (stats.invalidRows > 0) {
+        toast.warning(
+          t('selectAudience.csvInvalidPhones', { count: stats.invalidRows }),
+        );
+      }
+
+      const rowsToSend = Math.max(0, stats.validRows - stats.excludedRows);
+      let planBlock: CsvReview['planBlock'] = null;
+      if (stats.newContacts > remaining('contacts')) planBlock = 'contacts';
+      else if (rowsToSend > remaining('bulk_messages')) planBlock = 'bulk_messages';
+
+      setReview({
+        ...stats,
+        rowsToSend,
+        planBlock,
+      });
+
+      const previewRows = Array.isArray(data.previewRows) ? data.previewRows : [];
+      onUpdate({
+        ...audience,
+        csvUploadId: data.uploadId as string,
+        csvFileName: data.fileName as string,
+        csvHeaders: (data.headers ?? []) as BroadcastCsvHeader[],
+        csvHeaderWarnings: (data.headerWarnings ?? []) as string[],
+        csvValidRowCount: stats.validRows,
+        csvTotalRowCount: stats.totalRows,
+        csvPreviewRows: previewRows,
+        // Keep legacy preview slice populated for Step 1 fallback
+        csvContacts: previewRows.map((r: { phone: string; cells?: Record<string, string> }) => ({
+          phone: r.phone,
+          name: r.cells?.name || undefined,
+        })),
+        csvRows: undefined,
+        mixedGroupIds: undefined,
+      });
+      e.target.value = '';
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : t('selectAudience.errorCsvParse'),
+      );
+      e.target.value = '';
+    } finally {
+      setUploadingCsv(false);
+    }
+  }
+
+  async function handleRemoveCsv() {
+    if (!audience.csvUploadId) return;
+    setRemovingCsv(true);
+    try {
+      await fetch(`/api/whatsapp/broadcast/csv-uploads/${audience.csvUploadId}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+      setReview(null);
+      if (csvInputRef.current) csvInputRef.current.value = '';
+      onUpdate({
+        ...audience,
+        csvUploadId: undefined,
+        csvFileName: undefined,
+        csvHeaders: undefined,
+        csvHeaderWarnings: undefined,
+        csvValidRowCount: undefined,
+        csvTotalRowCount: undefined,
+        csvPreviewRows: undefined,
+        csvContacts: undefined,
+        csvRows: undefined,
+        mixedGroupIds: undefined,
+      });
+    } finally {
+      setRemovingCsv(false);
+    }
   }
 
   /**
-   * Whole-file review: match every row number against the account's
-   * contacts and the exclusion tags, then run the plan pre-check for
-   * the WHOLE batch (new unique numbers vs the contact limit, rows to
-   * send vs the bulk quota). Runs when a file is picked or the
-   * exclusion list changes — the upsert the send path performs later
-   * is the same idempotent contact resolution, keyed on the number.
+   * Re-fetch DB-computed stats when the upload changes or exclude tags
+   * are toggled — never pulls all 50k rows into the browser.
    */
-  async function computeReview(
-    rows: BroadcastCsvRow[],
-    skipped: { phone: string; name?: string; sourceRow: number; reason: string }[],
-    excludeTagIds: string[],
-  ) {
-    const supabase = createClient();
-    const keys = [...new Set(rows.map((r) => r.key))];
-
-    const existingKeys = new Set<string>();
-    const LOOKUP_CHUNK = 500; // PostgREST .in(...) bound
-    for (let i = 0; i < keys.length; i += LOOKUP_CHUNK) {
-      const { data } = await supabase
-        .from('contacts')
-        .select('phone')
-        .in('phone_normalized', keys.slice(i, i + LOOKUP_CHUNK));
-      for (const c of data ?? []) {
-        const k = normalizeKey((c as { phone: string }).phone ?? '');
-        if (k) existingKeys.add(k);
+  async function refreshStagedReview(uploadId: string, excludeTagIds: string[]) {
+    try {
+      const qs = new URLSearchParams({
+        offset: '0',
+        limit: '1',
+        stats: '1',
+      });
+      if (excludeTagIds.length > 0) {
+        qs.set('excludeTagIds', excludeTagIds.join(','));
       }
+      const res = await fetch(
+        `/api/whatsapp/broadcast/csv-uploads/${uploadId}?${qs.toString()}`,
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      const stats = data.stats as {
+        totalRows: number;
+        validRows: number;
+        uniqueNumbers: number;
+        repeatedRows: number;
+        invalidRows: number;
+        existingContacts: number;
+        newContacts: number;
+        excludedRows: number;
+      };
+      if (!stats) return;
+
+      const rowsToSend = Math.max(0, stats.validRows - stats.excludedRows);
+      let planBlock: CsvReview['planBlock'] = null;
+      if (stats.newContacts > remaining('contacts')) planBlock = 'contacts';
+      else if (rowsToSend > remaining('bulk_messages')) planBlock = 'bulk_messages';
+
+      setReview({
+        ...stats,
+        rowsToSend,
+        planBlock,
+      });
+    } catch {
+      // Keep prior review if transient fetch fails.
     }
-
-    // How many ROWS the exclusion list will drop: excluded contact ids
-    // mapped back onto normalized numbers, then counted per row.
-    let excludedRows = 0;
-    if (excludeTagIds.length > 0) {
-      const { data: tagRows } = await supabase
-        .from('contact_tags')
-        .select('contact_id')
-        .in('tag_id', excludeTagIds);
-      const excludedContactIds = [...new Set((tagRows ?? []).map((r) => r.contact_id))];
-      if (excludedContactIds.length > 0) {
-        const excludedKeys = new Set<string>();
-        const ID_CHUNK = 500;
-        for (let i = 0; i < excludedContactIds.length; i += ID_CHUNK) {
-          const { data } = await supabase
-            .from('contacts')
-            .select('phone')
-            .in('id', excludedContactIds.slice(i, i + ID_CHUNK));
-          for (const c of data ?? []) {
-            const k = normalizeKey((c as { phone: string }).phone ?? '');
-            if (k) excludedKeys.add(k);
-          }
-        }
-        excludedRows = rows.filter((r) => excludedKeys.has(r.key)).length;
-      }
-    }
-
-    const uniqueNumbers = keys.length;
-    const existingNumbers = keys.filter((k) => existingKeys.has(k)).length;
-    const newContacts = uniqueNumbers - existingNumbers;
-    const rowsToSend = rows.length - excludedRows;
-
-    // Plan pre-check (whole batch, before anything is sent): the
-    // contact limit counts only NEW unique numbers; the bulk quota
-    // counts every row, repeats included — each is a real message.
-    let planBlock: CsvReview['planBlock'] = null;
-    if (newContacts > remaining('contacts')) planBlock = 'contacts';
-    else if (rowsToSend > remaining('bulk_messages')) planBlock = 'bulk_messages';
-
-    setReview({
-      totalRows: rows.length + skipped.length,
-      validRows: rows.length,
-      uniqueNumbers,
-      repeatedRows: Math.max(0, rows.length - uniqueNumbers),
-      newContacts,
-      existingContacts: existingNumbers,
-      excludedRows,
-      skipped,
-      rowsToSend,
-      planBlock,
-    });
   }
 
-  // (Re)compute the review whenever the rows or the exclusion list
-  // change. All setStates land after awaits — no sync-in-effect.
   const excludeKey = (audience.excludeTagIds ?? []).join(',');
   useEffect(() => {
-    if (audience.type !== 'csv' || !audience.csvRows || audience.csvRows.length === 0) {
+    if (audience.type !== 'csv' || !audience.csvUploadId) {
       setReview(null);
       return;
     }
-    if (!accountId) return; // RLS-scoped lookups need an account context
-    void computeReview(audience.csvRows, csvSkipped, audience.excludeTagIds ?? []);
+    if (!accountId) return;
+    void refreshStagedReview(audience.csvUploadId, audience.excludeTagIds ?? []);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, audience.type, audience.csvRows, csvSkipped, excludeKey]);
+  }, [accountId, audience.type, audience.csvUploadId, excludeKey]);
 
   // Hand the user a ready-to-fill template matching the format the parser
   // expects (Name, CountryCode, Whatsapp — no `+`, country code split out).
@@ -477,31 +502,36 @@ export function Step2SelectAudience({
     URL.revokeObjectURL(url);
   }
 
-  // Review rows carry their file line numbers, so the skipped list
-  // downloads exactly as the spreadsheet exported it — row number first
-  // — and the corrected file re-picks cleanly.
-  function downloadSkippedCsv() {
-    if (!review || review.skipped.length === 0) return;
-    const csvRows = [
-      ['row', 'phone', 'name', 'reason'],
-      ...review.skipped.map((s) => [
-        String(s.sourceRow),
-        s.phone,
-        s.name ?? '',
-        s.reason,
-      ]),
-    ];
-    const blob = new Blob([csvRows.map((r) => r.join(',')).join('\r\n')], {
-      type: 'text/csv;charset=utf-8;',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'skipped-rows.csv';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+  async function downloadSkippedCsv() {
+    if (!audience.csvUploadId) return;
+    try {
+      const res = await fetch(
+        `/api/whatsapp/broadcast/csv-uploads/${audience.csvUploadId}/skipped`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            excludeTagIds: audience.excludeTagIds ?? [],
+          }),
+        },
+      );
+      if (!res.ok) {
+        toast.error('Failed to download skipped rows.');
+        return;
+      }
+      const csvText = await res.text();
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'skipped-rows.csv';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      toast.error('Failed to download skipped rows.');
+    }
   }
 
   function toggleTag(tagId: string) {
@@ -542,7 +572,7 @@ export function Step2SelectAudience({
   // would have to refuse later.
   const csvReady =
     audience.type !== 'csv' ||
-    (!!review && review.planBlock === null && review.rowsToSend > 0);
+    (!!audience.csvUploadId && !!review && review.planBlock === null && review.rowsToSend > 0);
 
   // A groups audience with no resolvable members (all picked groups are
   // empty, or every member lands on an exclude tag) sends nothing —
@@ -565,9 +595,7 @@ export function Step2SelectAudience({
       (audience.type === 'custom_field' &&
         !!audience.customField?.fieldId &&
         audience.customField.value.length > 0) ||
-      (audience.type === 'csv' &&
-        audience.csvContacts &&
-        audience.csvContacts.length > 0));
+      (audience.type === 'csv' && Boolean(audience.csvUploadId)));
 
   return (
     <div className="space-y-6">
@@ -604,6 +632,20 @@ export function Step2SelectAudience({
                     option.type === 'csv' ? audience.csvRows : undefined,
                   csvFileName:
                     option.type === 'csv' ? audience.csvFileName : undefined,
+                  csvUploadId:
+                    option.type === 'csv' ? audience.csvUploadId : undefined,
+                  csvHeaders:
+                    option.type === 'csv' ? audience.csvHeaders : undefined,
+                  csvHeaderWarnings:
+                    option.type === 'csv' ? audience.csvHeaderWarnings : undefined,
+                  csvValidRowCount:
+                    option.type === 'csv' ? audience.csvValidRowCount : undefined,
+                  csvTotalRowCount:
+                    option.type === 'csv' ? audience.csvTotalRowCount : undefined,
+                  csvPreviewRows:
+                    option.type === 'csv' ? audience.csvPreviewRows : undefined,
+                  mixedGroupIds:
+                    option.type === 'csv' ? audience.mixedGroupIds : undefined,
                 })
               }
               className={`flex items-start gap-3 rounded-xl border p-4 text-left transition-all ${
@@ -775,22 +817,28 @@ export function Step2SelectAudience({
 
           <button
             type="button"
+            disabled={uploadingCsv}
             onClick={() => csvInputRef.current?.click()}
-            className="group flex w-full flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-6 text-center transition-colors hover:border-primary/40 hover:bg-muted/70"
+            className="group flex w-full flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-6 text-center transition-colors hover:border-primary/40 hover:bg-muted/70 disabled:opacity-60"
           >
             <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-muted text-muted-foreground group-hover:text-foreground">
-              {csvFileName ? (
+              {uploadingCsv ? (
+                <Loader2 className="h-5 w-5 animate-spin text-primary" />
+              ) : csvFileName ? (
                 <FileText className="h-5 w-5" />
               ) : (
                 <Upload className="h-5 w-5" />
               )}
             </div>
             <p className="text-sm text-foreground">
-              {csvFileName ?? t('selectAudience.uploadCsv')}
+              {uploadingCsv
+                ? 'Uploading & staging CSV…'
+                : csvFileName ?? t('selectAudience.uploadCsv')}
             </p>
-            {csvCount > 0 && (
+            {csvCount > 0 && !uploadingCsv && (
               <p className="text-xs text-primary">
                 {t('selectAudience.csvContactsFound', { count: csvCount })}
+                {' · Click to replace file'}
               </p>
             )}
           </button>
@@ -803,7 +851,24 @@ export function Step2SelectAudience({
             className="hidden"
           />
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {audience.csvUploadId ? (
+              <button
+                type="button"
+                disabled={removingCsv || uploadingCsv}
+                onClick={() => void handleRemoveCsv()}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-red-400 hover:underline disabled:opacity-50"
+              >
+                {removingCsv ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                Remove file
+              </button>
+            ) : (
+              <span />
+            )}
             <button
               type="button"
               onClick={downloadSampleCsv}
@@ -814,8 +879,22 @@ export function Step2SelectAudience({
             </button>
           </div>
 
+          {audience.csvHeaderWarnings && audience.csvHeaderWarnings.length > 0 && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300 space-y-1">
+              <div className="flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                Header adjustments applied
+              </div>
+              <ul className="list-disc pl-5 space-y-0.5">
+                {audience.csvHeaderWarnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* Whole-file review — every valid row sends, repeats included. */}
-          {audience.csvRows && audience.csvRows.length > 0 && (
+          {audience.csvUploadId && (
             <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3">
               {review ? (
                 <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-3">
@@ -866,7 +945,7 @@ export function Step2SelectAudience({
                   <p className="text-muted-foreground">
                     {t('selectAudience.csvReviewSkipped')}
                     <span className="ml-1 font-medium text-foreground">
-                      {review.skipped.length.toLocaleString()}
+                      {review.invalidRows.toLocaleString()}
                     </span>
                   </p>
                 </div>
@@ -883,10 +962,17 @@ export function Step2SelectAudience({
                 {t('selectAudience.csvReviewEveryRow')}
               </p>
 
-              {review && review.skipped.length > 0 && (
+              {audience.csvHeaders && audience.csvHeaders.length > 0 && (
+                <div className="text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">Detected columns:</span>{' '}
+                  {audience.csvHeaders.map((h) => h.label).join(', ')}
+                </div>
+              )}
+
+              {review && review.invalidRows > 0 && (
                 <button
                   type="button"
-                  onClick={downloadSkippedCsv}
+                  onClick={() => void downloadSkippedCsv()}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
                 >
                   <Download className="h-3.5 w-3.5" />

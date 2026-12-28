@@ -14,6 +14,11 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { TemplatePreview } from '@/components/settings/template-preview';
+import {
+  extractTemplateVariableScopes,
+  resolveScopeValue,
+  type VariableMapping,
+} from '@/lib/broadcast-csv-variables';
 import { parseCarousel } from '@/lib/whatsapp/carousel';
 import {
   ArrowRight,
@@ -39,9 +44,11 @@ interface PreviewRecipient {
   company?: string | null;
 }
 
-interface VariableMapping {
-  type: 'static' | 'field' | 'custom_field';
-  value: string;
+interface PreviewRowData {
+  rowNumber: number;
+  phone: string;
+  phoneNormalized: string | null;
+  cells: Record<string, string>;
 }
 
 interface Step1Props {
@@ -56,6 +63,9 @@ interface Step1Props {
    * working if the wizard doesn't pass it.
    */
   audienceCsvContacts?: { phone: string; name?: string }[];
+  csvUploadId?: string;
+  csvValidRowCount?: number;
+  csvPreviewRows?: PreviewRowData[];
   /**
    * Variable mappings from step 3. Only relevant when the user steps
    * back to the template screen — the preview then reflects the exact
@@ -85,6 +95,9 @@ export function Step1ChooseTemplate({
   onNext,
   onBack,
   audienceCsvContacts,
+  csvUploadId,
+  csvValidRowCount,
+  csvPreviewRows,
   variables,
 }: Step1Props) {
   const t = useTranslations('Broadcasts.wizard');
@@ -101,6 +114,9 @@ export function Step1ChooseTemplate({
   const [contacts, setContacts] = useState<PreviewRecipient[]>([]);
   const [previewIndex, setPreviewIndex] = useState(0);
   const [customValues, setCustomValues] = useState<Map<string, string>>(new Map());
+  const [fetchedCsvRow, setFetchedCsvRow] = useState<PreviewRowData | null>(null);
+
+  const hasStagedCsv = Boolean(csvUploadId && (csvValidRowCount ?? 0) > 0);
 
   // Only APPROVED templates can be sent via Meta — anything else would
   // 400 at broadcast time. select('*') ships the full detail row
@@ -175,7 +191,7 @@ export function Step1ChooseTemplate({
   // literal audience), otherwise a page of real contacts so Step 1 can
   // already show per-recipient values before the audience is narrowed.
   useEffect(() => {
-    if (audienceCsvContacts?.length) return;
+    if (hasStagedCsv || audienceCsvContacts?.length) return;
     let cancelled = false;
     (async () => {
       const supabase = createClient();
@@ -189,9 +205,42 @@ export function Step1ChooseTemplate({
     return () => {
       cancelled = true;
     };
-  }, [audienceCsvContacts]);
+  }, [hasStagedCsv, audienceCsvContacts]);
+
+  const totalRecipients = hasStagedCsv
+    ? (csvValidRowCount ?? csvPreviewRows?.length ?? 0)
+    : audienceCsvContacts?.length
+      ? audienceCsvContacts.length
+      : contacts.length;
+
+  // Clamp in case the list shrank (CSV swapped out between wizard steps).
+  const safeIndex = Math.min(previewIndex, Math.max(totalRecipients - 1, 0));
+
+  useEffect(() => {
+    if (!hasStagedCsv || !csvUploadId) {
+      setFetchedCsvRow(null);
+      return;
+    }
+    if (csvPreviewRows && safeIndex < csvPreviewRows.length) {
+      setFetchedCsvRow(csvPreviewRows[safeIndex]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const res = await fetch(
+        `/api/whatsapp/broadcast/csv-uploads/${csvUploadId}?offset=${safeIndex}&limit=1&stats=0&validOnly=1`,
+      );
+      if (!res.ok || cancelled) return;
+      const data = await res.json();
+      if (!cancelled) setFetchedCsvRow(data.previewRows?.[0] ?? null);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasStagedCsv, csvUploadId, csvPreviewRows, safeIndex]);
 
   const recipients = useMemo<PreviewRecipient[]>(() => {
+    if (hasStagedCsv) return [];
     if (audienceCsvContacts?.length) {
       return audienceCsvContacts.map((c, i) => ({
         id: `csv:${i}:${c.phone}`,
@@ -200,11 +249,19 @@ export function Step1ChooseTemplate({
       }));
     }
     return contacts;
-  }, [audienceCsvContacts, contacts]);
+  }, [hasStagedCsv, audienceCsvContacts, contacts]);
 
-  // Clamp in case the list shrank (CSV swapped out between wizard steps).
-  const safeIndex = Math.min(previewIndex, Math.max(recipients.length - 1, 0));
-  const recipient = recipients[safeIndex] ?? null;
+  const recipient: PreviewRecipient | null = hasStagedCsv
+    ? fetchedCsvRow
+      ? {
+          id: `csvrow:${fetchedCsvRow.rowNumber}`,
+          name: fetchedCsvRow.cells?.name || null,
+          phone: fetchedCsvRow.phone,
+          email: fetchedCsvRow.cells?.email || null,
+          company: fetchedCsvRow.cells?.company || null,
+        }
+      : null
+    : (recipients[safeIndex] ?? null);
 
   // A template change restarts the walkthrough at the first recipient.
   useEffect(() => {
@@ -219,7 +276,7 @@ export function Step1ChooseTemplate({
   // Custom-field values for the recipient currently being previewed.
   // CSV ids are synthetic — only real contact rows can have them.
   useEffect(() => {
-    if (!usesCustomField || !recipient || recipient.id.startsWith('csv:')) {
+    if (!usesCustomField || !recipient || recipient.id.startsWith('csv:') || recipient.id.startsWith('csvrow:')) {
       setCustomValues((prev) => (prev.size ? new Map() : prev));
       return;
     }
@@ -255,33 +312,34 @@ export function Step1ChooseTemplate({
     const max = Math.max(...matches.map((m) => Number(m[1])));
     if (!recipient) return [];
 
-    const fieldMap: Record<string, string | null | undefined> = {
-      name: recipient.name,
-      phone: recipient.phone,
-      email: recipient.email,
-      company: recipient.company,
-    };
-
+    const scopes = extractTemplateVariableScopes(selectedTemplate);
     const out: string[] = new Array(max).fill('');
     for (let n = 1; n <= max; n++) {
+      const scope = scopes.find((s) => s.kind === 'body' && s.varIndex === n);
       const mapping = variables?.[String(n)];
       let value = '';
-      if (mapping?.value) {
-        if (mapping.type === 'static') {
-          value = mapping.value;
-        } else if (mapping.type === 'field') {
-          value = fieldMap[mapping.value] ?? '';
-        } else if (mapping.type === 'custom_field') {
-          value = customValues.get(mapping.value) ?? '';
-        }
+      if (mapping && scope) {
+        const res = resolveScopeValue({
+          mapping,
+          scope,
+          source: hasStagedCsv ? 'csv' : 'contact',
+          contact: recipient as unknown as Parameters<typeof resolveScopeValue>[0]['contact'],
+          customValues,
+          csvCells: hasStagedCsv ? (fetchedCsvRow?.cells ?? null) : null,
+        });
+        if (res.ok) value = res.value;
       }
       if (!value) value = selectedTemplate.sample_values?.body?.[n - 1]?.trim() ?? '';
       out[n - 1] = value;
     }
     return out;
-  }, [selectedTemplate, recipient, variables, customValues]);
+  }, [selectedTemplate, recipient, variables, customValues, hasStagedCsv, fetchedCsvRow]);
 
-  const recipientLabel = recipient ? recipient.name || recipient.phone : '';
+  const recipientLabel = hasStagedCsv && fetchedCsvRow
+    ? `Row ${fetchedCsvRow.rowNumber} · ${fetchedCsvRow.phone}`
+    : recipient
+      ? recipient.name || recipient.phone
+      : '';
 
   // Carousel templates preview exactly like the builder: the shared
   // PhoneMockup carousel mode reads the parsed card document (the row
@@ -343,6 +401,7 @@ export function Step1ChooseTemplate({
               <Button
                 variant="link"
                 size="sm"
+                nativeButton={false}
                 render={<Link href="/templates" />}
                 className="h-auto p-0 text-primary"
               >
@@ -442,7 +501,7 @@ export function Step1ChooseTemplate({
         />
 
         {/* Recipient stepper sits under the phone, not above it. */}
-        {selectedTemplate && recipients.length > 0 && (
+        {selectedTemplate && totalRecipients > 0 && (
           <div className="mt-2 flex items-center justify-center gap-1">
             <Button
               variant="ghost"
@@ -457,15 +516,15 @@ export function Step1ChooseTemplate({
               {t('chooseTemplate.previewingAs')}{' '}
               <span className="font-medium text-foreground">{recipientLabel}</span>
               {' '}
-              ({safeIndex + 1}/{recipients.length})
+              ({safeIndex + 1}/{totalRecipients.toLocaleString()})
             </span>
             <Button
               variant="ghost"
               size="icon-xs"
               aria-label={t('chooseTemplate.nextRecipient')}
-              disabled={safeIndex >= recipients.length - 1}
+              disabled={safeIndex >= totalRecipients - 1}
               onClick={() =>
-                setPreviewIndex((i) => Math.min(i + 1, recipients.length - 1))
+                setPreviewIndex((i) => Math.min(i + 1, totalRecipients - 1))
               }
             >
               <ChevronRight className="h-3.5 w-3.5" />
@@ -473,7 +532,7 @@ export function Step1ChooseTemplate({
           </div>
         )}
 
-        {selectedTemplate && recipients.length === 0 && (
+        {selectedTemplate && totalRecipients === 0 && (
           <p className="mt-2 text-center text-[11px] text-muted-foreground">
             {t('chooseTemplate.noRecipientsHint')}
           </p>

@@ -1117,7 +1117,8 @@
         "fieldMap": {
           "name": "이름",
           "phone": "전화번호",
-          "email": "이메일"
+          "email": "이메일",
+          "company": "회사"
         }
       },
       "scheduleSend": {
